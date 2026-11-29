@@ -27,6 +27,8 @@ if (typeof window !== 'undefined' && !(window as any).__TAURI_INTERNALS__) {
         }
         case 'get_app_info':
           return { name: 'Send2Me', version: '0.0.1', os: 'Windows', arch: 'x64' };
+        case 'cmd_get_update_bootstrap':
+          return { currentVersion: '0.0.1', justUpdated: false, isDev: true };
         case 'get_settings_cached':
         case 'get_settings':
           return {

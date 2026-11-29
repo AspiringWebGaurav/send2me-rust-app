@@ -27,3 +27,10 @@ futures-util = "0.3"
 bytes = "1.5"
 uuid = { version = "1.8", features = ["v4", "serde"] }
 anyhow = "1.0"
+
+# Keep dependencies optimized in dev builds so TLS, QUIC, and 34MB AES-GCM OTA decrypt run near-native speed
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.aes-gcm]
+opt-level = 3

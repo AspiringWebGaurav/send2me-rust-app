@@ -66,8 +66,18 @@
         })();
       } catch (e) {}
     </script>
+    <script>
+      try {
+        if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+          document.documentElement.classList.add('dark');
+          document.documentElement.style.backgroundColor = '#090d16';
+        } else {
+          document.documentElement.style.backgroundColor = '#f8fafc';
+        }
+      } catch (e) {}
+    </script>
   </head>
-  <body>
+  <body style="background-color: inherit;">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

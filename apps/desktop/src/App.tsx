@@ -9,6 +9,7 @@ import { FolderSync } from "./pages/FolderSync";
 import { DriveRoom } from "./pages/DriveRoom";
 import { DriveGuest } from "./pages/DriveGuest";
 import { useEffect } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { MotionConfig } from "framer-motion";
 import { isPermissionGranted, requestPermission } from '@tauri-apps/plugin-notification';
@@ -28,8 +29,18 @@ export default function App() {
   const fetchAppInfo = useAppStore(state => state.fetchAppInfo);
 
   useEffect(() => {
-    fetchSettings();
-    fetchAppInfo();
+    // Hydrate runtime state & theme first, then paint and reveal native window with zero blank flash
+    Promise.allSettled([
+      fetchSettings(),
+      fetchAppInfo(),
+      useUpdateStore.getState().initUpdateBootstrap(),
+    ]).then(() => {
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          invoke('cmd_notify_dom_ready').catch(() => {});
+        });
+      });
+    });
 
     useTransferStore.getState().initListeners();
     useSyncStore.getState().initListeners();
@@ -40,15 +51,15 @@ export default function App() {
       window.location.hash = restored.route;
     }
 
-    // Smooth UI mounting delay on boot: check for updates
+    // Silent boot update check after 1.5s delay (never flashes UP TO DATE when already current)
     const updateTimeout = setTimeout(() => {
-      useUpdateStore.getState().checkForUpdates(true);
+      useUpdateStore.getState().checkForUpdates(false);
     }, 1500);
 
     let unlistenUiOpened: (() => void) | undefined;
     listen('ui-opened', () => {
       setTimeout(() => {
-        useUpdateStore.getState().checkForUpdates(true);
+        useUpdateStore.getState().checkForUpdates(false);
       }, 500);
     }).then(u => { unlistenUiOpened = u; }).catch(() => {});
 
@@ -65,7 +76,7 @@ export default function App() {
       if (now - lastFocusCheck > 20000) {
         lastFocusCheck = now;
         setTimeout(() => {
-          useUpdateStore.getState().checkForUpdates(true);
+          useUpdateStore.getState().checkForUpdates(false);
         }, 800);
       }
     };
@@ -73,7 +84,7 @@ export default function App() {
 
     const handleOnline = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
-        useUpdateStore.getState().checkForUpdates(true);
+        useUpdateStore.getState().checkForUpdates(false);
       }
     };
     window.addEventListener('online', handleOnline);

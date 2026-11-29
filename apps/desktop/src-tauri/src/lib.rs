@@ -20,6 +20,9 @@ use transfer::history::HistoryManager;
 
 type TransferPromptMap = std::collections::HashMap<String, tokio::sync::oneshot::Sender<(bool, Option<String>)>>;
 
+static SHOULD_SHOW_ON_DOM_READY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 pub struct AppState {
     pub network_manager: Arc<network::network_manager::NetworkManager>,
     pub peer_registry: network::discovery::PeerRegistry,
@@ -44,19 +47,7 @@ struct AppInfo {
 #[tauri::command]
 fn get_app_info(app: AppHandle) -> AppInfo {
     let package_info = app.package_info();
-    
-    // Check for an OS-level version override file to simulate updates robustly without localstorage
-    let mut path = dirs::config_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
-    let suffix = std::env::var("SEND2ME_APP_DIR_SUFFIX").unwrap_or_default();
-    path.push(format!("send2me{}", suffix));
-    path.push("version_override.txt");
-    
-    let mut version = package_info.version.to_string();
-    if let Ok(override_ver) = std::fs::read_to_string(&path) {
-        if !override_ver.trim().is_empty() {
-            version = override_ver.trim().to_string();
-        }
-    }
+    let version = ota::resolve_current_version();
 
     AppInfo {
         name: package_info.name.clone(),
@@ -67,7 +58,16 @@ fn get_app_info(app: AppHandle) -> AppInfo {
 }
 
 #[tauri::command]
-fn set_app_version_override(version: String) -> Result<(), String> {
+fn cmd_get_update_bootstrap() -> ota::UpdateBootstrapInfo {
+    ota::UpdateBootstrapInfo {
+        current_version: ota::resolve_current_version(),
+        just_updated: ota::take_just_updated_on_boot(),
+        is_dev: ota::is_dev_runtime(),
+    }
+}
+
+#[tauri::command]
+fn set_app_version_override(app: AppHandle, version: String) -> Result<(), String> {
     let mut path = dirs::config_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
     let suffix = std::env::var("SEND2ME_APP_DIR_SUFFIX").unwrap_or_default();
     path.push(format!("send2me{}", suffix));
@@ -76,6 +76,7 @@ fn set_app_version_override(version: String) -> Result<(), String> {
     
     let res = std::fs::write(&path, &version).map_err(|e| e.to_string());
     ota::sync_windows_installed_version(&version);
+    refresh_tray_tooltip(&app);
     res
 }
 
@@ -187,6 +188,15 @@ fn show_main_window(window: tauri::WebviewWindow) {
 }
 
 #[tauri::command]
+fn cmd_notify_dom_ready(app: AppHandle) {
+    if SHOULD_SHOW_ON_DOM_READY.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        if let Some(win) = app.get_webview_window("main") {
+            restore_and_focus_window(&win);
+        }
+    }
+}
+
+#[tauri::command]
 fn is_autostart_registered() -> bool {
     autostart::is_autostart_registered()
 }
@@ -197,21 +207,7 @@ fn set_autostart_registered(enable: bool) -> Result<(), String> {
 }
 
 fn clean_superseded_old_binaries() {
-    if let Ok(current_exe) = std::env::current_exe() {
-        if let Some(parent_dir) = current_exe.parent() {
-            if let Ok(entries) = std::fs::read_dir(parent_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if let Some(ext) = path.extension() {
-                        let ext_str = ext.to_string_lossy().to_lowercase();
-                        if ext_str == "old" || ext_str == "bad" || ext_str == "staged" || ext_str == "tmp" {
-                            let _ = std::fs::remove_file(path);
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let _ = ota::clean_superseded_old_binaries();
 }
 
 #[tauri::command]
@@ -245,10 +241,11 @@ fn cmd_check_update_staged(target_version: String) -> bool {
 
 #[tauri::command]
 async fn cmd_download_and_stage_update(
+    app: tauri::AppHandle,
     url: String,
     target_version: String,
 ) -> Result<String, String> {
-    ota::download_and_stage_update(&url, &target_version)
+    ota::download_and_stage_update(&app, &url, &target_version)
         .await
         .map(|p| p.to_string_lossy().to_string())
 }
@@ -382,6 +379,20 @@ fn get_hardware_id() -> String {
     final_hwid
 }
 
+pub fn format_tray_tooltip() -> String {
+    format!("S2M V{}", ota::resolve_current_version())
+}
+
+#[cfg(desktop)]
+pub fn refresh_tray_tooltip(app: &AppHandle) {
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        let _ = tray.set_tooltip(Some(&format_tray_tooltip()));
+    }
+}
+
+#[cfg(not(desktop))]
+pub fn refresh_tray_tooltip(_app: &AppHandle) {}
+
 #[cfg(desktop)]
 pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
     use tauri::tray::{TrayIconBuilder, TrayIconEvent};
@@ -432,7 +443,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
 
     let mut builder = TrayIconBuilder::with_id("main-tray")
-        .tooltip("Send2Me - Folder Sync & Transfer Daemon")
+        .tooltip(&format_tray_tooltip())
         .menu(&menu);
 
     if let Some(icon) = app.default_window_icon().cloned() {
@@ -721,6 +732,7 @@ pub fn run() {
             #[cfg(target_os = "windows")]
             wait_for_parent_exit();
             clean_superseded_old_binaries();
+            let has_post_update_show = ota::mark_boot_post_update_flag();
 
             // Dynamically synchronize Windows Installed Apps Registry on boot
             let current_info = get_app_info(app.handle().clone());
@@ -747,15 +759,29 @@ pub fn run() {
                 let should_show = if is_background_boot {
                     false
                 } else if is_restarted {
-                    is_explicit_show
+                    is_explicit_show || has_post_update_show
                 } else {
                     true
                 };
 
+                // Keep window hidden until React finishes first paint (prevents blank white screen on boot & update reboot)
+                let _ = win.hide();
                 if should_show {
-                    restore_and_focus_window(&win);
+                    SHOULD_SHOW_ON_DOM_READY.store(true, std::sync::atomic::Ordering::Release);
+                    let fallback_app = app.handle().clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(2600));
+                        if SHOULD_SHOW_ON_DOM_READY.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                            let app_show = fallback_app.clone();
+                            let _ = fallback_app.run_on_main_thread(move || {
+                                if let Some(w) = app_show.get_webview_window("main") {
+                                    restore_and_focus_window(&w);
+                                }
+                            });
+                        }
+                    });
                 } else {
-                    let _ = win.hide();
+                    SHOULD_SHOW_ON_DOM_READY.store(false, std::sync::atomic::Ordering::Release);
                     #[cfg(target_os = "windows")]
                     {
                         set_process_priority_background(true);
@@ -1010,6 +1036,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_app_info,
+            cmd_get_update_bootstrap,
             set_app_version_override,
             execute_auto_update,
             cmd_fetch_update_manifest,
@@ -1065,6 +1092,7 @@ pub fn run() {
             services::p2p_drive_service::deny_request,
             services::p2p_drive_service::kick_guest,
             show_main_window,
+            cmd_notify_dom_ready,
             is_autostart_registered,
             set_autostart_registered
         ])

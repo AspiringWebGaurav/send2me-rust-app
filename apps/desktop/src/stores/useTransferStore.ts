@@ -185,7 +185,8 @@ export const useTransferStore = create<TransferState>((set, get) => ({
         setTimeout(async () => {
           try {
             const { useUpdateStore, hasActiveFileTransfers } = await import('./useUpdateStore');
-            if (useUpdateStore.getState().status === 'waiting_timer' && !hasActiveFileTransfers()) {
+            const st = useUpdateStore.getState().status;
+            if ((st === 'queued' || st === 'waiting_timer') && !hasActiveFileTransfers()) {
               useUpdateStore.getState().evaluateAndApplyUpdate(true);
             }
           } catch {}

@@ -7,12 +7,8 @@ ManifestDPIAware true
 ManifestDPIAwareness PerMonitorV2
 
 CRCCheck force
-!if "lzma" == "none"
-  SetCompress off
-!else
-  ; Set the compression algorithm. We default to LZMA.
-  SetCompressor /SOLID "lzma"
-!endif
+; Enforce uncompressed instant-unpack packaging per ecosystem NSIS standard
+SetCompress off
 
 ; Keep above !include to stay ahead of any plugin command
 ; see https://github.com/tauri-apps/tauri/pull/15422#discussion_r3289239624
@@ -801,7 +797,9 @@ Section Install
   FileOpen $0 "$INSTDIR\developer_info.txt" w
   FileWrite $0 "Developer: Gaurav Patil$\r$\n"
   FileWrite $0 "Portfolio: https://gauravpatil.site$\r$\n"
+  FileWrite $0 "Apps Hub: https://apps.gauravpatil.site$\r$\n"
   FileWrite $0 "App: Send2Me$\r$\n"
+  FileWrite $0 "Portal: https://send2me.apps.gauravpatil.site$\r$\n"
   FileWrite $0 "Domain: https://send2me.eu.cc$\r$\n"
   FileClose $0
 
@@ -1065,12 +1063,7 @@ Section Uninstall
     !insertmacro NSIS_HOOK_POSTUNINSTALL
   !endif
 
-  ; Launch official uninstalled page in default browser
-  ${If} $UpdateMode <> 1
-    ExecShell "open" "https://send2me.eu.cc/uninstalled"
-  ${EndIf}
-
-  ; Auto-close uninstaller upon completion (frictionless zero-click finish, never stuck on Next/Close)
+  ; Auto-close uninstaller upon completion silently (zero browser redirect / zero spam)
   SetAutoClose true
 SectionEnd
 

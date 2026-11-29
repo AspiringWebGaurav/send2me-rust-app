@@ -39,7 +39,7 @@ export function Footer() {
   }, []);
 
   return (
-    <footer className="relative h-9 border-t border-border/60 bg-panel/75 backdrop-blur-xl flex items-center justify-between px-3 sm:px-4 md:px-5 z-50 shrink-0 text-[10px] sm:text-[11px] font-medium tracking-wide w-full select-none">
+    <footer className="relative h-10 border-t border-border/60 bg-panel/75 backdrop-blur-xl flex items-center justify-between px-3 sm:px-4 md:px-5 z-50 shrink-0 text-[10px] sm:text-[11px] font-medium tracking-wide w-full select-none">
       {/* Left: System & P2P Status */}
       <div className="flex items-center gap-2 sm:gap-2.5 shrink-0 z-10">
         <div className={`flex items-center gap-1.5 transition-colors ${isOnline ? 'text-foreground/80' : 'text-danger'}`}>
@@ -68,8 +68,8 @@ export function Footer() {
         </div>
       </div>
 
-      {/* Center: App Version Lockup (Centering with left & right breathing space) */}
-      <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 flex items-center justify-center pointer-events-auto">
+      {/* Center: App Version Lockup (Passive status display with >=8px vertical breathing space) */}
+      <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 flex items-center justify-center pointer-events-none">
         <ScheduleMeVersionLockup />
       </div>
 

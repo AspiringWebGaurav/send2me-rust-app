@@ -5,6 +5,7 @@ import { motion, AnimatePresence } from "framer-motion";
 import { Card, CardContent } from "../components/ui/Card";
 import { useSettingsStore } from "../stores/useSettingsStore";
 import { useAppStore } from "../stores/useAppStore";
+import { useUpdateStore } from "../stores/useUpdateStore";
 import { useNotificationStore } from "../stores/useNotificationStore";
 import { open } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
@@ -74,6 +75,9 @@ export function Settings() {
   const fetchSettings = useSettingsStore(s => s.fetchSettings);
   const updateSettings = useSettingsStore(s => s.updateSettings);
   const appInfo = useAppStore(s => s.appInfo);
+  const currentVersion = useUpdateStore(s => s.currentVersion);
+  const updateStatus = useUpdateStore(s => s.status);
+  const isCheckingUpdates = useUpdateStore(s => s.isChecking);
   const fetchAppInfo = useAppStore(s => s.fetchAppInfo);
   const [activeTab, setActiveTab] = useState<SettingsTab>('general');
   const location = useLocation();
@@ -436,15 +440,25 @@ export function Settings() {
                       <div>
                         <div className="font-semibold text-sm tracking-tight">{appInfo?.name || "Send2Me"}</div>
                         <div className="text-[11px] text-muted-foreground tabular-nums">
-                          Version {appInfo?.version || "0.0.1"} · {appInfo?.os} {appInfo?.arch}
+                          v{(currentVersion || appInfo?.version || "0.0.1").replace(/^v+/i, "")} · {appInfo?.os} {appInfo?.arch}
                         </div>
                       </div>
                     </div>
-                    {hwid && (
-                      <span className="font-mono text-[10px] bg-secondary/80 px-2 py-0.5 rounded border border-border/50 text-muted-foreground tabular-nums">
-                        HWID: {hwid}
-                      </span>
-                    )}
+                    <div className="flex items-center gap-2">
+                      <button
+                        onClick={() => useUpdateStore.getState().checkForUpdates(true)}
+                        disabled={isCheckingUpdates}
+                        className="flex items-center gap-1.5 font-mono-tabular text-[10px] uppercase tracking-wider bg-secondary hover:bg-secondary/80 text-foreground px-2.5 py-1 rounded-md border border-border/50 transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw className={cn("w-3 h-3", isCheckingUpdates && "animate-spin")} />
+                        <span>{isCheckingUpdates ? "Checking..." : updateStatus === 'up_to_date' ? "Up to date" : "Check updates"}</span>
+                      </button>
+                      {hwid && (
+                        <span className="font-mono text-[10px] bg-secondary/80 px-2 py-0.5 rounded border border-border/50 text-muted-foreground tabular-nums">
+                          HWID: {hwid}
+                        </span>
+                      )}
+                    </div>
                   </div>
 
                   {hwid && (

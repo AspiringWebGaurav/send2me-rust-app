@@ -799,7 +799,7 @@ Section Install
   FileWrite $0 "Portfolio: https://gauravpatil.site$\r$\n"
   FileWrite $0 "Apps Hub: https://apps.gauravpatil.site$\r$\n"
   FileWrite $0 "App: Send2Me$\r$\n"
-  FileWrite $0 "Portal: https://send2me.apps.gauravpatil.site$\r$\n"
+  FileWrite $0 "Portal: https://s2m.apps.gauravpatil.site$\r$\n"
   FileWrite $0 "Domain: https://send2me.eu.cc$\r$\n"
   FileClose $0
 

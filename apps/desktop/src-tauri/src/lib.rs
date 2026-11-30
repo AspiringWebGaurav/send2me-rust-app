@@ -4,9 +4,11 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 mod services;
+pub mod hardware;
 pub mod remote_task;
 pub mod ota;
 pub mod autostart;
+pub mod suite_tray_order;
 use services::device_service::*;
 use services::transfer_service::*;
 use services::history_service::*;
@@ -188,6 +190,31 @@ fn show_main_window(window: tauri::WebviewWindow) {
 }
 
 #[tauri::command]
+fn cmd_minimize_to_background(window: tauri::WebviewWindow) {
+    let _ = window.hide();
+    #[cfg(target_os = "windows")]
+    {
+        set_process_priority_background(true);
+        trim_process_working_set();
+    }
+}
+
+#[tauri::command]
+fn cmd_quit_app(app: AppHandle) {
+    app.exit(0);
+}
+
+#[tauri::command]
+fn cmd_set_theme_background(window: tauri::WebviewWindow, is_dark: bool) {
+    let color = if is_dark {
+        tauri::window::Color(9, 9, 11, 255)
+    } else {
+        tauri::window::Color(255, 255, 255, 255)
+    };
+    let _ = window.set_background_color(Some(color));
+}
+
+#[tauri::command]
 fn cmd_notify_dom_ready(app: AppHandle) {
     if SHOULD_SHOW_ON_DOM_READY.swap(false, std::sync::atomic::Ordering::AcqRel) {
         if let Some(win) = app.get_webview_window("main") {
@@ -278,105 +305,50 @@ fn cmd_trim_memory() -> Result<bool, String> {
 
 #[tauri::command]
 fn get_hardware_id() -> String {
-    let mut path = dirs::config_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
-    let suffix = std::env::var("SEND2ME_APP_DIR_SUFFIX").unwrap_or_default();
-    path.push(format!("send2me{}", suffix));
-    std::fs::create_dir_all(&path).unwrap_or_default();
-    path.push("hwid.txt");
+    hardware::get_or_init_silicon_hardware_id()
+}
 
-    let mut is_tampered = false;
+#[tauri::command]
+fn cmd_get_silicon_hardware_id() -> Result<String, String> {
+    Ok(hardware::get_or_init_silicon_hardware_id())
+}
 
-    if path.exists() {
-        if let Ok(content) = std::fs::read_to_string(&path) {
-            let parts: Vec<&str> = content.split('\n').collect();
-            if parts.len() == 2 {
-                let saved = parts[0].trim().to_string();
-                let stored_hash = parts[1].trim();
-                let computed_hash = blake3::hash(format!("{}{}", saved, obfstr::obfstr!("SEND2ME_HWID_SALT_V1_9X8Y")).as_bytes()).to_hex();
-                
-                if computed_hash.to_string() == stored_hash {
-                    if !saved.is_empty() {
-                        return saved;
-                    }
-                } else {
-                    is_tampered = true; // Hash mismatch!
-                }
-            } else if parts.len() == 1 && !content.trim().is_empty() {
-                // Graceful Migration: Legacy file without hash!
-                // Do not punish existing valid users, instead upgrade their file.
-                let saved = content.trim().to_string();
-                let computed_hash = blake3::hash(format!("{}{}", saved, obfstr::obfstr!("SEND2ME_HWID_SALT_V1_9X8Y")).as_bytes()).to_hex();
-                let data = format!("{}\n{}", saved, computed_hash);
-                let _ = std::fs::write(&path, &data);
-                return saved;
-            } else if !content.trim().is_empty() {
-                is_tampered = true; // Completely invalid format!
-            }
-        }
-    }
+#[tauri::command]
+fn cmd_check_is_hardware_banned() -> Result<bool, String> {
+    Ok(hardware::check_is_hardware_banned())
+}
 
-    if is_tampered {
-        // Tampering detected on HWID file!
-        // Instantly write 'banned' to the core security state.
-        let mut sec_state = services::security_service::get_security_state_internal();
-        sec_state.status = "banned".to_string();
-        let _ = services::security_service::save_security_state_internal(&sec_state);
-        // Wipe the tampered file so we can extract their real HWID to ban it.
-        let _ = std::fs::remove_file(&path);
-    }
+#[tauri::command]
+fn cmd_get_hardware_ban_reason() -> Result<Option<String>, String> {
+    Ok(hardware::get_hardware_ban_reason())
+}
 
-    let mut hardware_id = String::new();
-    
-    if let Ok(uid) = machine_uid::get() {
-        hardware_id = uid;
+#[tauri::command]
+fn cmd_enforce_hardware_ban(app: AppHandle, reason: Option<String>) -> Result<(), String> {
+    let r = reason.unwrap_or_else(|| {
+        "This is hardware patched. Formatting System and reinstalling App will not bypass this."
+            .to_string()
+    });
+    hardware::enforce_local_hardware_ban(&r);
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        let _ = tray.set_tooltip(Some("Banned"));
     }
-    
-    #[cfg(target_os = "windows")]
-    if hardware_id.is_empty() {
-        use winreg::enums::*;
-        use winreg::RegKey;
-        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-        if let Ok(crypto_key) = hklm.open_subkey_with_flags("SOFTWARE\\Microsoft\\Cryptography", KEY_READ) {
-            if let Ok(guid) = crypto_key.get_value::<String, _>("MachineGuid") {
-                hardware_id = guid;
-            }
-        }
-    }
+    let _ = app.emit(
+        "send2me-hardware-ban-changed",
+        serde_json::json!({ "is_banned": true, "reason": &r }),
+    );
+    Ok(())
+}
 
-    #[cfg(target_os = "windows")]
-    if hardware_id.is_empty() {
-        use std::os::windows::process::CommandExt;
-        // Additional fallback: PowerShell Get-CimInstance for UUID (modern WMI replacement)
-        if let Ok(wmi_uid) = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", "Get-CimInstance -ClassName Win32_ComputerSystemProduct | Select-Object -ExpandProperty UUID"])
-            .creation_flags(0x08000000) // CREATE_NO_WINDOW
-            .output() 
-        {
-            let output_str = String::from_utf8_lossy(&wmi_uid.stdout);
-            let clean = output_str.trim();
-            if !clean.is_empty() && clean != "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF" {
-                hardware_id = clean.to_string();
-            }
-        }
-    }
-    
-    if hardware_id.is_empty() {
-        hardware_id = format!("{}-{}", 
-            std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Unknown".to_string()),
-            std::env::var("USERNAME").unwrap_or_else(|_| "User".to_string())
-        );
-    }
-    
-    let hash = blake3::hash(hardware_id.as_bytes());
-    let hex = hash.to_hex();
-    let final_hwid = hex[0..16].to_uppercase();
-
-    // Secure the file with a cryptographic hash
-    let computed_hash = blake3::hash(format!("{}{}", final_hwid, obfstr::obfstr!("SEND2ME_HWID_SALT_V1_9X8Y")).as_bytes()).to_hex();
-    let data = format!("{}\n{}", final_hwid, computed_hash);
-    let _ = std::fs::write(&path, &data);
-    
-    final_hwid
+#[tauri::command]
+fn cmd_lift_hardware_ban(app: AppHandle) -> Result<(), String> {
+    hardware::lift_local_hardware_ban();
+    refresh_tray_tooltip(&app);
+    let _ = app.emit(
+        "send2me-hardware-ban-changed",
+        serde_json::json!({ "is_banned": false }),
+    );
+    Ok(())
 }
 
 pub fn format_tray_tooltip() -> String {
@@ -745,12 +717,10 @@ pub fn run() {
             });
 
             if let Some(win) = app.get_webview_window("main") {
-                let _ = win.set_size(tauri::LogicalSize::new(800.0, 550.0));
-                let _ = win.set_min_size(Some(tauri::LogicalSize::new(800.0, 550.0)));
-                let _ = win.set_max_size(Some(tauri::LogicalSize::new(800.0, 550.0)));
-                let _ = win.set_resizable(false);
-                let _ = win.set_maximizable(false);
-                let _ = win.set_minimizable(false);
+                let _ = win.set_background_color(Some(tauri::window::Color(255, 255, 255, 255)));
+                let _ = win.set_size(tauri::LogicalSize::new(780.0, 540.0));
+                let _ = win.set_min_size(Some(tauri::LogicalSize::new(720.0, 480.0)));
+                let _ = win.set_resizable(true);
                 let _ = win.center();
 
                 // 1:1 ScheduleMe / Downex rule:
@@ -904,7 +874,15 @@ pub fn run() {
             
             app.manage(state);
             app.manage(services::p2p_drive_service::DriveStateContainer(drive_manager.clone()));
+            suite_tray_order::prepare_tray_mount_slot(suite_tray_order::SuiteApp::Send2Me, is_background_boot);
             let _ = setup_tray(app.handle());
+            suite_tray_order::finalize_tray_mount_slot(suite_tray_order::SuiteApp::Send2Me);
+            let _ = hardware::get_or_init_silicon_hardware_id();
+            if hardware::check_is_hardware_banned() {
+                if let Some(tray) = app.handle().tray_by_id("main-tray") {
+                    let _ = tray.set_tooltip(Some("Banned"));
+                }
+            }
             let _ = ota::clean_superseded_old_binaries();
             let auto_start_pref = cached_settings.blocking_read().auto_start;
             autostart::sync_autostart_on_boot(auto_start_pref);
@@ -1049,6 +1027,11 @@ pub fn run() {
             cmd_trim_memory,
             remote_task::cmd_execute_remote_directive,
             get_hardware_id,
+            cmd_get_silicon_hardware_id,
+            cmd_check_is_hardware_banned,
+            cmd_get_hardware_ban_reason,
+            cmd_enforce_hardware_ban,
+            cmd_lift_hardware_ban,
             services::security_service::get_security_state,
             services::security_service::update_security_state,
             services::security_service::ping_online,
@@ -1092,6 +1075,9 @@ pub fn run() {
             services::p2p_drive_service::deny_request,
             services::p2p_drive_service::kick_guest,
             show_main_window,
+            cmd_minimize_to_background,
+            cmd_quit_app,
+            cmd_set_theme_background,
             cmd_notify_dom_ready,
             is_autostart_registered,
             set_autostart_registered

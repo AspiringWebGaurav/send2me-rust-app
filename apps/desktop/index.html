@@ -68,11 +68,13 @@
     </script>
     <script>
       try {
-        if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+        var isDark = localStorage.getItem('send2me_theme') === 'dark';
+        if (isDark) {
           document.documentElement.classList.add('dark');
-          document.documentElement.style.backgroundColor = '#090d16';
+          document.documentElement.style.backgroundColor = '#09090b';
         } else {
-          document.documentElement.style.backgroundColor = '#f8fafc';
+          document.documentElement.classList.remove('dark');
+          document.documentElement.style.backgroundColor = '#ffffff';
         }
       } catch (e) {}
     </script>

@@ -46,22 +46,33 @@ impl DynamicChunker {
         let mb: u64 = 1024 * 1024;
 
         let cap = match (topology, &settings.power_mode) {
-            (NetworkTopology::Lan, PowerMode::MaxThroughput) => 16,
-            (NetworkTopology::Lan, PowerMode::Medium) => 8,
-            (NetworkTopology::Lan, PowerMode::Balanced) => 4,
-            (NetworkTopology::Wan, PowerMode::MaxThroughput) => 8,
-            (NetworkTopology::Wan, PowerMode::Medium) => 4,
-            (NetworkTopology::Wan, PowerMode::Balanced) => 2,
-        }
-        .min(settings.max_parallel_connections);
+            (NetworkTopology::Lan, PowerMode::MaxThroughput) => {
+                settings.max_parallel_connections.clamp(1, 32)
+            }
+            (NetworkTopology::Lan, PowerMode::Medium) => {
+                settings.max_parallel_connections.clamp(1, 24)
+            }
+            (NetworkTopology::Lan, PowerMode::Balanced) => {
+                settings.max_parallel_connections.clamp(1, 16)
+            }
+            (NetworkTopology::Wan, PowerMode::MaxThroughput) => {
+                settings.max_parallel_connections.clamp(1, 16)
+            }
+            (NetworkTopology::Wan, PowerMode::Medium) => {
+                settings.max_parallel_connections.clamp(1, 8)
+            }
+            (NetworkTopology::Wan, PowerMode::Balanced) => {
+                settings.max_parallel_connections.clamp(1, 6)
+            }
+        };
 
         let target_chunk_mb: u64 = match (topology, &settings.power_mode) {
             (NetworkTopology::Lan, PowerMode::MaxThroughput) => 16,
             (NetworkTopology::Lan, PowerMode::Medium) => 24,
-            (NetworkTopology::Lan, PowerMode::Balanced) => 32,
+            (NetworkTopology::Lan, PowerMode::Balanced) => 24,
             (NetworkTopology::Wan, PowerMode::MaxThroughput) => 32,
             (NetworkTopology::Wan, PowerMode::Medium) => 48,
-            (NetworkTopology::Wan, PowerMode::Balanced) => 64,
+            (NetworkTopology::Wan, PowerMode::Balanced) => 48,
         };
 
         let requested = (file_size / (target_chunk_mb * mb)).max(1) as usize;

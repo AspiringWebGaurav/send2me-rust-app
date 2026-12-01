@@ -184,6 +184,7 @@ pub async fn handle_incoming_connection(
                                     revision: sync_meta.revision,
                                     size: file_meta.file_size,
                                     is_deleted: false,
+                                    modified_ns: sync::file_mtime_ns(&meta),
                                 };
                                 let _ = manifest_db.upsert_file(&file_record);
                             }
@@ -193,12 +194,25 @@ pub async fn handle_incoming_connection(
             }
         }
 
+        let has_space = if intent == IntentType::Delete || intent == IntentType::Rename || already_exists {
+            true
+        } else {
+            super::receiver::available_space_for_dir(base_folder)
+                .map(|avail| avail.saturating_sub(128 * 1024 * 1024) >= file_meta.file_size)
+                .unwrap_or(true)
+        };
+
         // Reply PreFlightResponse
-        let resp = StreamMessage::PreFlightResponse { accepted: true, has_space: true, already_exists };
+        let resp = StreamMessage::PreFlightResponse { accepted: has_space, has_space, already_exists };
         if let Ok(bytes) = serde_json::to_vec(&resp) {
             let _ = send.write_u32(bytes.len() as u32).await;
             let _ = send.write_all(&bytes).await;
             let _ = send.flush().await;
+        }
+
+        if !has_space {
+            let _ = send.finish();
+            return;
         }
 
         if already_exists {
@@ -228,6 +242,7 @@ pub async fn handle_incoming_connection(
                 revision: sync_meta.revision,
                 size: 0,
                 is_deleted: true,
+                modified_ns: 0,
             };
             let _ = manifest_db.upsert_file(&file_record);
             
@@ -274,6 +289,7 @@ pub async fn handle_incoming_connection(
                     revision: sync_meta.revision,
                     size: file_meta.file_size,
                     is_deleted: false,
+                    modified_ns: sync::read_mtime_ns(&new_target_path),
                 };
                 let _ = manifest_db.upsert_file(&file_record);
                 
@@ -358,11 +374,13 @@ pub async fn handle_incoming_connection(
                     use std::os::windows::fs::OpenOptionsExt;
                     options.share_mode(0x7); // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
                 }
-                let mut chunk_file = tokio::fs::OpenOptions::from(options).open(&tmp_path_clone).await?;
-                chunk_file.seek(SeekFrom::Start(header.start_offset)).await?;
+                let raw_chunk_file = tokio::fs::OpenOptions::from(options).open(&tmp_path_clone).await?;
+                let mut raw_chunk_file = raw_chunk_file;
+                raw_chunk_file.seek(SeekFrom::Start(header.start_offset)).await?;
+                let mut chunk_file = tokio::io::BufWriter::with_capacity(512 * 1024, raw_chunk_file);
 
                 let mut bytes_read = 0;
-                let mut buf = vec![0u8; 2 * 1024 * 1024]; // 2MB buffer
+                let mut buf = vec![0u8; 512 * 1024]; // 512KB buffered writer matches QUIC frame size without RAM bloat
                 let mut last_emit = std::time::Instant::now();
 
                 while bytes_read < header.chunk_size {
@@ -475,7 +493,7 @@ async fn complete_transfer(
     }
 
     if success {
-        ignore_cache.ignore_temporarily(target_path.clone(), std::time::Duration::from_secs(5)).await;
+        ignore_cache.ignore_temporarily(target_path.clone(), std::time::Duration::from_secs(8)).await;
         
         if let Err(e) = tokio::fs::rename(&tmp_path, &target_path).await {
             tracing::error!("Failed to rename: {}", e);
@@ -489,6 +507,7 @@ async fn complete_transfer(
                 revision: sync_meta.revision,
                 size: file_meta.file_size,
                 is_deleted: false,
+                modified_ns: sync::read_mtime_ns(&target_path),
             };
             let _ = manifest_db.upsert_file(&file_record);
         }

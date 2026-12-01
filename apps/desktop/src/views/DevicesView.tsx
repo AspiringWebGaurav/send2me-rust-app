@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
 import {
   Check,
@@ -16,7 +17,7 @@ import { useDeviceStore } from '../stores/useDeviceStore';
 import { useTransferStore } from '../stores/useTransferStore';
 import { useNavigationStore } from '../stores/useNavigationStore';
 import { useNotificationStore } from '../stores/useNotificationStore';
-import { usePeersPolling } from '../hooks/usePeersPolling';
+import type { PeerBeacon } from '../models/device';
 import { sanitizePairingCode } from '../lib/pairing';
 import { ConfirmModal } from '../components/ConfirmModal';
 
@@ -28,7 +29,8 @@ export const DevicesView: React.FC = () => {
   const fetchActiveTransfers = useTransferStore((s) => s.fetchActiveTransfers);
   const setActiveTab = useNavigationStore((s) => s.setActiveTab);
 
-  const { peers } = usePeersPolling(3000);
+  const [peers, setPeers] = useState<PeerBeacon[]>([]);
+  const [copiedDeviceId, setCopiedDeviceId] = useState<string | null>(null);
 
   const [showPairBar, setShowPairBar] = useState(false);
   const [pairCode, setPairCode] = useState('');
@@ -39,6 +41,27 @@ export const DevicesView: React.FC = () => {
 
   useEffect(() => {
     void fetchTrustedDevices();
+    invoke<PeerBeacon[]>('get_peers')
+      .then((list) => setPeers(Array.isArray(list) ? list : []))
+      .catch(() => {});
+
+    let cancelled = false;
+    let unsub: (() => void) | null = null;
+    listen<PeerBeacon[]>('peers-updated', (event) => {
+      const list = Array.isArray(event.payload) ? event.payload : [];
+      setPeers(list);
+      void fetchTrustedDevices();
+    })
+      .then((u) => {
+        if (cancelled) u();
+        else unsub = u;
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+      if (unsub) unsub();
+    };
   }, [fetchTrustedDevices]);
 
   const ownCode = localDevice?.pairingCode?.toUpperCase() || '....';
@@ -183,9 +206,11 @@ export const DevicesView: React.FC = () => {
         ) : (
           <div className="grid grid-cols-2 gap-2.5">
             {trustedDevices.map((dev) => {
-              const isOnline = peers.some(
+              const livePeer = peers.find(
                 (p) => p.pairing_code.toUpperCase() === (dev.pairingCode || '').toUpperCase()
               );
+              const isOnline = Boolean(livePeer);
+              const hwid = dev.hardwareId || livePeer?.hardware_id || null;
 
               return (
                 <div
@@ -211,7 +236,7 @@ export const DevicesView: React.FC = () => {
                       </div>
                     </div>
 
-                    <span className="inline-flex items-center gap-1 text-[10px] font-mono-tabular uppercase">
+                    <span className="inline-flex items-center gap-1 text-[10px] font-mono-tabular uppercase shrink-0">
                       <span
                         className={`w-1.5 h-1.5 rounded-full ${
                           isOnline ? 'bg-emerald-500' : 'bg-zinc-300 dark:bg-zinc-600'
@@ -221,6 +246,30 @@ export const DevicesView: React.FC = () => {
                         {isOnline ? 'Online' : 'Offline'}
                       </span>
                     </span>
+                  </div>
+
+                  <div className="px-2 py-1 rounded border border-zinc-200/70 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/50 flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-mono-tabular text-zinc-700 dark:text-zinc-300 select-text break-all">
+                      {hwid || 'ID unavailable (update peer app)'}
+                    </span>
+                    {hwid && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard.writeText(hwid);
+                          setCopiedDeviceId(dev.id);
+                          window.setTimeout(() => setCopiedDeviceId(null), 1500);
+                        }}
+                        title="Copy Hardware ID"
+                        className="text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 shrink-0 cursor-pointer"
+                      >
+                        {copiedDeviceId === dev.id ? (
+                          <Check className="w-3 h-3 text-emerald-500" />
+                        ) : (
+                          <Copy className="w-3 h-3" />
+                        )}
+                      </button>
+                    )}
                   </div>
 
                   <div className="flex items-center justify-between pt-2 border-t border-zinc-100 dark:border-zinc-800/80">

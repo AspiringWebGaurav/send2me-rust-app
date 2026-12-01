@@ -31,6 +31,7 @@ pub enum DriveCommand {
     RequestDownload(String), // Guest -> Host: file_id
     RequestUpload(std::path::PathBuf), // Guest -> Host: path of file to upload
     Kick,
+    Leave,
     RefreshFiles, // Signal to re-send file list
 }
 
@@ -40,6 +41,9 @@ pub struct DriveState {
     pub files: HashMap<String, VirtualFile>,
     pub pending_requests: HashMap<String, DriveRequest>,
     pub active_guests: HashMap<String, (String, UnboundedSender<DriveCommand>)>, // Node ID -> (Name, Sender)
+    pub guest_connected: bool,
+    pub remote_files: Vec<DriveFileMeta>,
+    pub download_dir: Option<PathBuf>,
     pub host_cmd_tx: Option<UnboundedSender<DriveCommand>>, // Sender for Guest to communicate with its background loop
 }
 

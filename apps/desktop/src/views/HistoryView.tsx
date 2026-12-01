@@ -1,8 +1,10 @@
 import React, { useMemo, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import {
   ArrowDownLeft,
   ArrowUpRight,
   Clock,
+  FolderOpen,
   Plus,
   Trash2,
 } from 'lucide-react';
@@ -14,6 +16,7 @@ import { ConfirmModal } from '../components/ConfirmModal';
 export const HistoryView: React.FC = () => {
   const records = useHistoryStore((s) => s.records);
   const clearHistory = useHistoryStore((s) => s.clearHistory);
+  const deleteHistoryRecord = useHistoryStore((s) => s.deleteHistoryRecord);
   const setActiveTab = useNavigationStore((s) => s.setActiveTab);
 
   const [filter, setFilter] = useState<'all' | 'outgoing' | 'incoming'>('all');
@@ -135,6 +138,32 @@ export const HistoryView: React.FC = () => {
                   >
                     {rec.status}
                   </span>
+                  {rec.status === 'completed' && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void invoke('open_history_file_location', {
+                          filePath: rec.filePath ?? null,
+                        }).catch(() => {})
+                      }
+                      title={
+                        rec.direction === 'outgoing'
+                          ? 'Open sent file folder'
+                          : 'Open received file folder'
+                      }
+                      className="w-7 h-7 rounded border border-zinc-200 dark:border-zinc-700 flex items-center justify-center text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void deleteHistoryRecord(rec.id)}
+                    title="Delete from history"
+                    className="w-7 h-7 rounded border border-zinc-200 dark:border-zinc-700 flex items-center justify-center text-zinc-500 hover:text-red-600 hover:border-red-300 dark:hover:border-red-800 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
                 </div>
               </div>
             );

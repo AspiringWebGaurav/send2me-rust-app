@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { downloadDir, homeDir } from '@tauri-apps/api/path';
 import { open } from '@tauri-apps/plugin-dialog';
-import { openPath, openUrl } from '@tauri-apps/plugin-opener';
+import { openUrl } from '@tauri-apps/plugin-opener';
 import {
   Check,
   Copy,
@@ -23,6 +23,7 @@ import { useNotificationStore } from '../stores/useNotificationStore';
 import { useDeviceStore } from '../stores/useDeviceStore';
 import { useHistoryStore } from '../stores/useHistoryStore';
 import { ConfirmModal } from '../components/ConfirmModal';
+import type { SystemConcurrencyProfile } from '../models/settings';
 
 interface SettingsViewProps {
   darkMode: boolean;
@@ -85,6 +86,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ darkMode, onSetDarkM
   const [firewallAllowed, setFirewallAllowed] = useState(true);
   const [isOptimizing, setIsOptimizing] = useState(false);
   const [optimizedDone, setOptimizedDone] = useState(false);
+  const [concurrencyProfile, setConcurrencyProfile] = useState<SystemConcurrencyProfile | null>(null);
 
   useEffect(() => {
     void fetchSettings();
@@ -93,6 +95,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ darkMode, onSetDarkM
       .catch(() => {});
     invoke<boolean>('check_firewall_permission')
       .then((ok) => setFirewallAllowed(Boolean(ok)))
+      .catch(() => {});
+    invoke<SystemConcurrencyProfile>('get_system_concurrency_profile')
+      .then((profile) => setConcurrencyProfile(profile))
       .catch(() => {});
   }, [fetchSettings]);
 
@@ -139,10 +144,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ darkMode, onSetDarkM
   const handleOpenFolder = async () => {
     if (!settings) return;
     try {
-      const resolved = await resolveDownloadsPath(settings.downloadsFolder);
-      if (resolved) {
-        await openPath(resolved);
-      }
+      await invoke('open_receive_folder', { path: settings.downloadsFolder });
     } catch (e) {
       useNotificationStore.getState().addNotification({
         type: 'error',
@@ -206,8 +208,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ darkMode, onSetDarkM
       startMinimized: false,
       notificationsEnabled: true,
       animationsEnabled: true,
-      transferEngineMode: 'balanced',
-      maxParallelConnections: 8,
+      autoConcurrency: true,
+      transferEngineMode: concurrencyProfile?.recommendedMode ?? 'balanced',
+      maxParallelConnections: concurrencyProfile?.recommendedConnections ?? 8,
       autoResumeTransfers: true,
       enableFolderSync: false,
     });
@@ -471,28 +474,53 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ darkMode, onSetDarkM
               <div>
                 <div className="text-[12.5px] font-semibold">QUIC Stream Concurrency</div>
                 <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                  Parallel streams for direct LAN &amp; multi-file throughput
+                  {concurrencyProfile
+                    ? settings.autoConcurrency !== false
+                      ? `Auto-detected ${concurrencyProfile.recommendedConnections}x for ${concurrencyProfile.cpuCores} cores, ${Math.max(1, Math.round(concurrencyProfile.totalRamMb / 1024))} GB RAM (${concurrencyProfile.tierLabel})`
+                      : `Manual ${settings.maxParallelConnections}x · Recommended ${concurrencyProfile.recommendedConnections}x for ${concurrencyProfile.cpuCores} cores, ${Math.max(1, Math.round(concurrencyProfile.totalRamMb / 1024))} GB RAM`
+                    : 'Parallel streams for direct LAN & multi-file throughput'}
                 </div>
               </div>
               <div className="inline-flex items-center border border-zinc-200 dark:border-zinc-700 rounded p-0.5 bg-zinc-50 dark:bg-zinc-950 text-[10.5px] font-mono-tabular shrink-0">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void updateSettings({
+                      autoConcurrency: true,
+                      transferEngineMode: concurrencyProfile?.recommendedMode ?? 'balanced',
+                      maxParallelConnections:
+                        concurrencyProfile?.recommendedConnections ?? settings.maxParallelConnections,
+                    })
+                  }
+                  className={`h-6 px-2.5 rounded-xs font-semibold cursor-pointer ${
+                    settings.autoConcurrency !== false
+                      ? 'bg-zinc-950 text-white dark:bg-zinc-100 dark:text-zinc-950'
+                      : 'text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200'
+                  }`}
+                >
+                  {concurrencyProfile
+                    ? `Auto (${concurrencyProfile.recommendedConnections}x)`
+                    : 'Auto'}
+                </button>
                 {(
-                  [
-                    { mode: 'balanced', label: '8x', connections: 8 },
-                    { mode: 'medium', label: '16x', connections: 16 },
-                    { mode: 'max_throughput', label: '32x', connections: 32 },
-                  ] as const
+                  concurrencyProfile?.options ?? [
+                    { mode: 'balanced' as const, label: '8x', connections: 8 },
+                    { mode: 'medium' as const, label: '16x', connections: 16 },
+                    { mode: 'max_throughput' as const, label: '32x', connections: 32 },
+                  ]
                 ).map((opt) => (
                   <button
                     key={opt.mode}
                     type="button"
                     onClick={() =>
                       void updateSettings({
+                        autoConcurrency: false,
                         transferEngineMode: opt.mode,
                         maxParallelConnections: opt.connections,
                       })
                     }
                     className={`h-6 px-2.5 rounded-xs font-semibold cursor-pointer ${
-                      settings.transferEngineMode === opt.mode
+                      settings.autoConcurrency === false && settings.transferEngineMode === opt.mode
                         ? 'bg-zinc-950 text-white dark:bg-zinc-100 dark:text-zinc-950'
                         : 'text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200'
                     }`}

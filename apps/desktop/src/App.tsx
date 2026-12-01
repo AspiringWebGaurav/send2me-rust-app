@@ -6,6 +6,7 @@ import { Send2MeWindowHeader } from './components/Send2MeWindowHeader';
 import { Send2MeSidebar } from './components/Send2MeSidebar';
 import { HardwareBannedView } from './components/HardwareBannedView';
 import { BindTermsModal } from './components/BindTermsModal';
+import { ConfirmModal } from './components/ConfirmModal';
 import { TransferView } from './views/TransferView';
 import { ActiveView } from './views/ActiveView';
 import { HistoryView } from './views/HistoryView';
@@ -19,6 +20,7 @@ import { useSettingsStore } from './stores/useSettingsStore';
 import { useTransferStore } from './stores/useTransferStore';
 import { useHistoryStore } from './stores/useHistoryStore';
 import { useSyncStore } from './stores/useSyncStore';
+import { useDriveStore } from './stores/useDriveStore';
 import { useUpdateStore } from './stores/useUpdateStore';
 import { useNavigationStore } from './stores/useNavigationStore';
 import { useHardwareBanStore } from './stores/useHardwareBanStore';
@@ -43,6 +45,8 @@ export default function App() {
   const activeTransfers = useTransferStore((s) => s.activeTransfers);
   const pendingRequests = useTransferStore((s) => s.pendingRequests);
   const respondToRequest = useTransferStore((s) => s.respondToRequest);
+  const diskSpaceAlert = useTransferStore((s) => s.diskSpaceAlert);
+  const clearDiskSpaceAlert = useTransferStore((s) => s.clearDiskSpaceAlert);
   const initTransferListeners = useTransferStore((s) => s.initListeners);
   const fetchActiveTransfers = useTransferStore((s) => s.fetchActiveTransfers);
 
@@ -108,6 +112,8 @@ export default function App() {
     void fetchHistory();
     initSyncListeners();
     void fetchBondedDevices();
+    useDriveStore.getState().initListeners();
+    void useDriveStore.getState().fetchDriveState();
     void useUpdateStore.getState().initUpdateBootstrap();
     void useHardwareBanStore.getState().initBanStatus();
 
@@ -126,15 +132,10 @@ export default function App() {
       void useUpdateStore.getState().checkForUpdates(true);
     };
 
-    // Silent boot check 1.2s after launch (never displays UP TO DATE)
+    // 1. Initial UI Open / Startup: Trigger detection strictly when the UI is visible to the user (1:1 Downex)
     const bootUpdateTimer = window.setTimeout(() => {
       triggerUiUpdateCheck();
     }, 1200);
-
-    // Periodic 20-minute background check
-    const periodicTimer = window.setInterval(() => {
-      triggerUiUpdateCheck();
-    }, 20 * 60 * 1000);
 
     let lastFocusCheck = Date.now();
     const handleOnline = () => {
@@ -190,7 +191,6 @@ export default function App() {
     return () => {
       cancelled = true;
       window.clearTimeout(bootUpdateTimer);
-      window.clearInterval(periodicTimer);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('focus', handleFocus);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
@@ -409,6 +409,31 @@ export default function App() {
           localDeviceName={localDevice?.name || 'This PC'}
           localOs={localDevice?.os || 'Windows'}
           isSender={currentBindPrompt.isSender}
+        />
+      )}
+
+      {diskSpaceAlert && (
+        <ConfirmModal
+          isOpen
+          onClose={clearDiskSpaceAlert}
+          onConfirm={() => {
+            if (diskSpaceAlert.role === 'receiver') {
+              useNavigationStore.getState().setActiveTab('settings');
+            }
+            clearDiskSpaceAlert();
+          }}
+          tone="danger"
+          title={
+            diskSpaceAlert.role === 'receiver'
+              ? 'Not Enough Disk Space'
+              : 'Receiver Out of Disk Space'
+          }
+          description={
+            diskSpaceAlert.role === 'receiver'
+              ? `Cannot save "${diskSpaceAlert.fileName}" (${formatFileSize(diskSpaceAlert.requiredBytes)}) to ${diskSpaceAlert.destinationPath}. Free space available: ${formatFileSize(diskSpaceAlert.availableBytes)}. Choose a folder with more space or free up disk space.`
+              : `${diskSpaceAlert.destinationPath} does not have enough free disk space to receive "${diskSpaceAlert.fileName}" (${formatFileSize(diskSpaceAlert.requiredBytes)}).`
+          }
+          confirmLabel={diskSpaceAlert.role === 'receiver' ? 'Open Settings' : 'OK'}
         />
       )}
     </div>

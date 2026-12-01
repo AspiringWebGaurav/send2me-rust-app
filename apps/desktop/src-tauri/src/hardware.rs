@@ -141,11 +141,6 @@ pub fn get_appdata_ban_file_path() -> Option<PathBuf> {
         .map(|local| PathBuf::from(local).join("com.send2me.app").join("hardware_ban.dat"))
 }
 
-fn is_valid_silicon_hwid(candidate: &str) -> bool {
-    let c = candidate.trim();
-    c.starts_with("S2M-") && c.len() == 23
-}
-
 /// Resolves or initializes the Silicon Hardware ID identically across terminal dev, installed exe, and reinstalls
 pub fn get_or_init_silicon_hardware_id() -> String {
     let legacy_hwid_path = get_appdata_dir().join("hwid.txt");
@@ -179,47 +174,9 @@ pub fn get_or_init_silicon_hardware_id() -> String {
         let _ = std::fs::remove_file(&legacy_hwid_path);
     }
 
-    // 1. Check $INSTDIR/security/hardware_id.dat
-    let mut resolved: Option<String> = None;
-    if let Some(p) = get_install_hardware_id_path() {
-        if let Ok(content) = std::fs::read_to_string(&p) {
-            let trimmed = content.trim().to_uppercase();
-            if is_valid_silicon_hwid(&trimmed) {
-                resolved = Some(trimmed);
-            }
-        }
-    }
-
-    // 2. Check %LOCALAPPDATA%/com.send2me.app/hardware_id.json
-    if resolved.is_none() {
-        if let Some(sidecar) = get_localappdata_hardware_id_path() {
-            if let Ok(content) = std::fs::read_to_string(&sidecar) {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
-                    if let Some(hw) = val.get("hardware_id").and_then(|v| v.as_str()) {
-                        let trimmed = hw.trim().to_uppercase();
-                        if is_valid_silicon_hwid(&trimmed) {
-                            resolved = Some(trimmed);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. Check %ALLUSERSPROFILE%/Send2Me/hardware_id.dat (survives uninstall & dev/installed switches)
-    if resolved.is_none() {
-        if let Some(prog) = get_programdata_hardware_id_path() {
-            if let Ok(content) = std::fs::read_to_string(&prog) {
-                let trimmed = content.trim().to_uppercase();
-                if is_valid_silicon_hwid(&trimmed) {
-                    resolved = Some(trimmed);
-                }
-            }
-        }
-    }
-
-    // 4. Derive deterministically from SMBIOS + MachineGuid + CPU/OS
-    let hwid = resolved.unwrap_or_else(derive_silicon_hardware_id);
+    // Always derive authoritative silicon HWID directly from firmware + machine identity
+    // so editing cached .dat/.json files cannot spoof the hardware ID.
+    let hwid = derive_silicon_hardware_id();
 
     // 5. Persist consistently to Anchor 1 ($INSTDIR/security/hardware_id.dat)
     if let Some(p) = get_install_hardware_id_path() {
@@ -269,54 +226,113 @@ pub fn get_or_init_silicon_hardware_id() -> String {
     hwid
 }
 
-/// Checks whether this machine is banned across all 3 self-healing NTFS anchors + security.bin
+const REG_BAN_SUBKEY: &str = r"Software\Send2Me\SystemIntegrity";
+
+fn compute_registry_ban_token(hwid: &str) -> String {
+    blake3::hash(format!("{}|BANNED|{}", hwid, obfstr::obfstr!("SEND2ME_REG_BAN_V1")).as_bytes())
+        .to_hex()
+        .to_string()
+}
+
+#[cfg(target_os = "windows")]
+fn read_registry_ban() -> Option<String> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let key = hkcu.open_subkey(REG_BAN_SUBKEY).ok()?;
+    let state: String = key.get_value("State").ok()?;
+    let expected = compute_registry_ban_token(&derive_silicon_hardware_id());
+    if state == expected {
+        let reason: String = key
+            .get_value("Reason")
+            .unwrap_or_else(|_| {
+                "This is hardware patched. Formatting System and reinstalling App will not bypass this."
+                    .to_string()
+            });
+        Some(reason)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn read_registry_ban() -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn write_registry_ban(reason: &str) {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if let Ok((key, _)) = hkcu.create_subkey(REG_BAN_SUBKEY) {
+        let token = compute_registry_ban_token(&derive_silicon_hardware_id());
+        let _ = key.set_value("State", &token);
+        let _ = key.set_value("Reason", &reason);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn write_registry_ban(_reason: &str) {}
+
+#[cfg(target_os = "windows")]
+fn clear_registry_ban() {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let _ = hkcu.delete_subkey_all(REG_BAN_SUBKEY);
+}
+
+#[cfg(not(target_os = "windows"))]
+fn clear_registry_ban() {}
+
+/// Checks whether this machine is banned across all 3 self-healing NTFS anchors, Windows Registry, and security.bin
 pub fn check_is_hardware_banned() -> bool {
     let mut is_banned = false;
+    let mut any_missing = false;
     let mut ban_reason = String::from(
         "This is hardware patched. Formatting System and reinstalling App will not bypass this.",
     );
 
-    if let Some(p) = get_install_ban_file_path() {
-        if p.exists() {
-            is_banned = true;
-            if let Ok(r) = std::fs::read_to_string(&p) {
-                if !r.trim().is_empty() {
-                    ban_reason = r.trim().to_string();
+    for path_opt in [
+        get_install_ban_file_path(),
+        get_programdata_ban_file_path(),
+        get_appdata_ban_file_path(),
+    ] {
+        if let Some(p) = path_opt {
+            if p.exists() {
+                is_banned = true;
+                if let Ok(r) = std::fs::read_to_string(&p) {
+                    if !r.trim().is_empty() {
+                        ban_reason = r.trim().to_string();
+                    }
                 }
+            } else {
+                any_missing = true;
             }
         }
     }
 
-    if let Some(p) = get_programdata_ban_file_path() {
-        if p.exists() {
-            is_banned = true;
-            if let Ok(r) = std::fs::read_to_string(&p) {
-                if !r.trim().is_empty() {
-                    ban_reason = r.trim().to_string();
-                }
-            }
+    if let Some(reg_reason) = read_registry_ban() {
+        is_banned = true;
+        if !reg_reason.trim().is_empty() {
+            ban_reason = reg_reason.trim().to_string();
         }
-    }
-
-    if let Some(p) = get_appdata_ban_file_path() {
-        if p.exists() {
-            is_banned = true;
-            if let Ok(r) = std::fs::read_to_string(&p) {
-                if !r.trim().is_empty() {
-                    ban_reason = r.trim().to_string();
-                }
-            }
-        }
+    } else {
+        any_missing = true;
     }
 
     let sec = crate::services::security_service::get_security_state_internal();
     if sec.status.eq_ignore_ascii_case("banned") {
         is_banned = true;
+    } else {
+        any_missing = true;
     }
 
-    static SELF_HEALED_THIS_BOOT: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
-    if is_banned && !SELF_HEALED_THIS_BOOT.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    if is_banned && any_missing {
         enforce_local_hardware_ban(&ban_reason);
     }
 
@@ -338,10 +354,10 @@ pub fn get_hardware_ban_reason() -> Option<String> {
             }
         }
     }
-    None
+    read_registry_ban()
 }
 
-/// Enforces the hardware ban locally across all 3 NTFS anchors + AES security.bin
+/// Enforces the hardware ban locally across all 3 NTFS anchors, Windows Registry, and AES security.bin
 pub fn enforce_local_hardware_ban(reason: &str) {
     let reason_payload = if reason.trim().is_empty() {
         "This is hardware patched. Formatting System and reinstalling App will not bypass this."
@@ -366,6 +382,8 @@ pub fn enforce_local_hardware_ban(reason: &str) {
         }
     }
 
+    write_registry_ban(reason_payload);
+
     let mut sec = crate::services::security_service::get_security_state_internal();
     sec.status = "banned".to_string();
     let _ = crate::services::security_service::save_security_state_internal(&sec);
@@ -384,6 +402,8 @@ pub fn lift_local_hardware_ban() {
             let _ = std::fs::remove_file(&p);
         }
     }
+
+    clear_registry_ban();
 
     let mut sec = crate::services::security_service::get_security_state_internal();
     sec.status = "active".to_string();
@@ -502,5 +522,28 @@ mod tests {
             lift_local_hardware_ban();
             assert!(!check_is_hardware_banned());
         }
+
+        // Verify Registry-only survival + self-healing when all file anchors are wiped
+        enforce_local_hardware_ban("Registry survival test");
+        for p in [
+            get_install_ban_file_path(),
+            get_programdata_ban_file_path(),
+            get_appdata_ban_file_path(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            clear_file_readonly_system(&p);
+            let _ = std::fs::remove_file(&p);
+        }
+        assert!(
+            check_is_hardware_banned(),
+            "ban must survive via Windows Registry even if all file anchors are deleted"
+        );
+        if let Some(p) = get_programdata_ban_file_path() {
+            assert!(p.exists(), "deleted file anchors must self-heal from Registry");
+        }
+        lift_local_hardware_ban();
+        assert!(!check_is_hardware_banned());
     }
 }

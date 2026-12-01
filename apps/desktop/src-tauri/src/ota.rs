@@ -372,13 +372,40 @@ pub fn verify_windows_pe_payload(payload: &[u8]) -> Result<(), String> {
 }
 
 static OTA_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static OTA_R2_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static OTA_NO_REDIRECT_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
 fn get_ota_http_client() -> &'static reqwest::Client {
     OTA_HTTP_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .tcp_nodelay(true)
             .connect_timeout(std::time::Duration::from_secs(12))
-            .timeout(std::time::Duration::from_secs(90))
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+fn get_ota_r2_client() -> &'static reqwest::Client {
+    OTA_R2_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .http1_only()
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(8)
+            .connect_timeout(std::time::Duration::from_secs(12))
+            .read_timeout(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+fn get_ota_no_redirect_client() -> &'static reqwest::Client {
+    OTA_NO_REDIRECT_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .tcp_nodelay(true)
+            .connect_timeout(std::time::Duration::from_secs(12))
+            .timeout(std::time::Duration::from_secs(15))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
@@ -413,6 +440,21 @@ pub fn is_version_quarantined(version: &str) -> bool {
     false
 }
 
+fn machine_identity_tag() -> (String, String) {
+    let hwid = crate::hardware::get_or_init_silicon_hardware_id();
+    let short: String = hwid
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(12)
+        .collect();
+    let short = if short.is_empty() {
+        "local".to_string()
+    } else {
+        short
+    };
+    (hwid, short)
+}
+
 /// Fetches latest release manifest via native reqwest (1:1 Downex parity: bypasses CORS,
 /// maps 404/204 to `{"no_release":true}`, enforces GPHost allowlist & quarantined_versions).
 pub async fn fetch_manifest(url: &str) -> Result<String, String> {
@@ -425,12 +467,14 @@ pub async fn fetch_manifest(url: &str) -> Result<String, String> {
         return Err("Update manifest URL must target authorized release endpoint".to_string());
     }
 
+    let (machine_id, _short_hwid) = machine_identity_tag();
     let client = get_ota_http_client();
     let resp = client
         .get(trimmed)
         .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
         .header("Accept", "application/json")
-        .header("Cache-Control", "no-cache")
+        .header("Cache-Control", "no-cache, no-store")
+        .header("X-Send2Me-Machine-Id", &machine_id)
         .timeout(std::time::Duration::from_secs(12))
         .send()
         .await
@@ -496,71 +540,212 @@ pub async fn download_and_stage_update(
         return Err("OTA update downloads require HTTPS in production".to_string());
     }
 
-    let client = get_ota_http_client();
+    let (machine_id, short_hwid) = machine_identity_tag();
+    let session_id = uuid::Uuid::new_v4().to_string();
 
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let download_url = if !url.contains("_t=") {
-        if url.contains('?') {
-            format!("{}&_t={}", url, now_ms)
-        } else {
-            format!("{}?_t={}", url, now_ms)
-        }
-    } else {
-        url.to_string()
-    };
-
-    tracing::info!("[Send2Me OTA] Downloading update from {} ...", download_url);
+    tracing::info!(
+        "[Send2Me OTA][{}] Resolving direct Global CDN URL from {} ...",
+        short_hwid,
+        url
+    );
     let _ = app.emit("update-download-progress", 1u32);
     let _ = app.emit(
         "ota-download-progress",
-        serde_json::json!({ "downloaded": 0, "total": 0, "percentage": 1 }),
+        serde_json::json!({
+            "downloaded": 0,
+            "total": 0,
+            "percentage": 1,
+            "machineId": machine_id,
+            "sessionId": session_id
+        }),
     );
 
-    let mut resp = client
-        .get(&download_url)
-        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
-        .send()
-        .await
-        .map_err(|e| format!("Download request failed: {}", e))?;
+    // Resolve GPHost 307 redirect once so all binary bytes stream directly from Cloudflare R2 CDN
+    // without touching Vercel bandwidth quota or bypassing CDN edge caching.
+    let direct_url = {
+        let no_redir = get_ota_no_redirect_client();
+        let probe = no_redir
+            .get(url)
+            .header("X-Send2Me-Machine-Id", &machine_id)
+            .send()
+            .await
+            .map_err(|e| format!("Failed to resolve CDN download URL: {}", e))?;
 
-    if !resp.status().is_success() {
-        return Err(format!("Download returned HTTP {}", resp.status()));
-    }
-
-    let total_bytes = resp.content_length().unwrap_or(0);
-    let mut bytes = if total_bytes > 0 && total_bytes < 256 * 1024 * 1024 {
-        Vec::with_capacity(total_bytes as usize)
-    } else {
-        Vec::with_capacity(16 * 1024 * 1024)
+        if probe.status().is_redirection() {
+            probe
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string())
+                .ok_or_else(|| "Release server redirect missing Location header".to_string())?
+        } else if probe.status().is_success() {
+            url.to_string()
+        } else {
+            return Err(format!("Download endpoint returned HTTP {}", probe.status()));
+        }
     };
 
-    let mut last_pct: u32 = 1;
-    let mut last_emit = std::time::Instant::now();
+    let r2_client = get_ota_r2_client();
 
-    while let Some(chunk) = resp
-        .chunk()
+    // Probe total size & HTTP Range support via a 1-byte GET (R2 presigned GetObject rejects HEAD).
+    let range_probe = r2_client
+        .get(&direct_url)
+        .header(reqwest::header::RANGE, "bytes=0-0")
+        .send()
         .await
-        .map_err(|e| format!("Failed to read download stream: {}", e))?
-    {
-        bytes.extend_from_slice(&chunk);
-        if total_bytes > 0 {
-            let pct = ((bytes.len() as f64 / total_bytes as f64) * 100.0)
-                .clamp(1.0, 99.0) as u32;
-            if pct > last_pct && (pct == 99 || last_emit.elapsed().as_millis() >= 16) {
-                last_pct = pct;
-                last_emit = std::time::Instant::now();
-                let _ = app.emit("update-download-progress", pct);
-                let _ = app.emit(
-                    "ota-download-progress",
-                    serde_json::json!({
-                        "downloaded": bytes.len(),
-                        "total": total_bytes,
-                        "percentage": pct
-                    }),
-                );
+        .map_err(|e| format!("CDN probe failed: {}", e))?;
+
+    let total_from_range: Option<u64> = if range_probe.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+        range_probe
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.rsplit('/').next())
+            .and_then(|s| s.parse::<u64>().ok())
+    } else {
+        None
+    };
+
+    let mut bytes: Vec<u8>;
+    if let Some(total_bytes) = total_from_range.filter(|&n| n >= 1024 * 1024 && n < 256 * 1024 * 1024) {
+        let total_usize = total_bytes as usize;
+        bytes = vec![0u8; total_usize];
+
+        let num_workers: usize = 6;
+        let chunk_size = total_usize.div_ceil(num_workers);
+        let downloaded_atomic = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let last_pct_atomic = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(1));
+
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(num_workers);
+        let mut offset = 0;
+        while offset < total_usize {
+            let end = (offset + chunk_size - 1).min(total_usize - 1);
+            ranges.push((offset, end));
+            offset = end + 1;
+        }
+
+        let mut join_set = tokio::task::JoinSet::new();
+        for (start, end) in ranges {
+            let client = r2_client.clone();
+            let u = direct_url.clone();
+            let dl_counter = downloaded_atomic.clone();
+            let last_pct_ref = last_pct_atomic.clone();
+            let app_handle = app.clone();
+            let m_id = machine_id.clone();
+            let s_id = session_id.clone();
+
+            join_set.spawn(async move {
+                let expected_len = end - start + 1;
+                let mut resp = client
+                    .get(&u)
+                    .header(reqwest::header::RANGE, format!("bytes={}-{}", start, end))
+                    .send()
+                    .await
+                    .map_err(|e| format!("Range download failed: {}", e))?;
+
+                if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT
+                    && !resp.status().is_success()
+                {
+                    return Err(format!("CDN range returned HTTP {}", resp.status()));
+                }
+
+                let mut part = Vec::with_capacity(expected_len);
+                while let Some(chunk) = resp
+                    .chunk()
+                    .await
+                    .map_err(|e| format!("Failed reading CDN range chunk: {}", e))?
+                {
+                    part.extend_from_slice(&chunk);
+                    let now_dl = dl_counter.fetch_add(chunk.len(), std::sync::atomic::Ordering::Relaxed)
+                        + chunk.len();
+                    let pct = ((now_dl as f64 / total_bytes as f64) * 100.0)
+                        .clamp(1.0, 99.0) as u32;
+                    let prev = last_pct_ref.load(std::sync::atomic::Ordering::Relaxed);
+                    if pct > prev
+                        && last_pct_ref
+                            .compare_exchange(
+                                prev,
+                                pct,
+                                std::sync::atomic::Ordering::Relaxed,
+                                std::sync::atomic::Ordering::Relaxed,
+                            )
+                            .is_ok()
+                    {
+                        let _ = app_handle.emit("update-download-progress", pct);
+                        let _ = app_handle.emit(
+                            "ota-download-progress",
+                            serde_json::json!({
+                                "downloaded": now_dl,
+                                "total": total_bytes,
+                                "percentage": pct,
+                                "machineId": m_id,
+                                "sessionId": s_id
+                            }),
+                        );
+                    }
+                }
+
+                if part.len() != expected_len {
+                    return Err(format!(
+                        "Incomplete CDN range segment: got {} bytes, expected {}",
+                        part.len(),
+                        expected_len
+                    ));
+                }
+                Ok((start, part))
+            });
+        }
+
+        while let Some(res) = join_set.join_next().await {
+            let (start, part) = res.map_err(|e| format!("CDN worker panicked: {}", e))??;
+            bytes[start..start + part.len()].copy_from_slice(&part);
+        }
+    } else {
+        // Fallback single-stream GET directly against resolved R2 URL
+        let mut resp = r2_client
+            .get(&direct_url)
+            .send()
+            .await
+            .map_err(|e| format!("Download request failed: {}", e))?;
+
+        if !resp.status().is_success() {
+            return Err(format!("Download returned HTTP {}", resp.status()));
+        }
+
+        let total_bytes = resp.content_length().unwrap_or(0);
+        bytes = if total_bytes > 0 && total_bytes < 256 * 1024 * 1024 {
+            Vec::with_capacity(total_bytes as usize)
+        } else {
+            Vec::with_capacity(16 * 1024 * 1024)
+        };
+
+        let mut last_pct: u32 = 1;
+        let mut last_emit = std::time::Instant::now();
+
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("Failed to read download stream: {}", e))?
+        {
+            bytes.extend_from_slice(&chunk);
+            if total_bytes > 0 {
+                let pct = ((bytes.len() as f64 / total_bytes as f64) * 100.0)
+                    .clamp(1.0, 99.0) as u32;
+                if pct > last_pct && (pct == 99 || last_emit.elapsed().as_millis() >= 16) {
+                    last_pct = pct;
+                    last_emit = std::time::Instant::now();
+                    let _ = app.emit("update-download-progress", pct);
+                    let _ = app.emit(
+                        "ota-download-progress",
+                        serde_json::json!({
+                            "downloaded": bytes.len(),
+                            "total": total_bytes,
+                            "percentage": pct,
+                            "machineId": machine_id,
+                            "sessionId": session_id
+                        }),
+                    );
+                }
             }
         }
     }
@@ -571,11 +756,14 @@ pub async fn download_and_stage_update(
         serde_json::json!({
             "downloaded": bytes.len(),
             "total": bytes.len(),
-            "percentage": 100
+            "percentage": 100,
+            "machineId": machine_id,
+            "sessionId": session_id
         }),
     );
     tracing::info!(
-        "[Send2Me OTA] Downloaded {} bytes. Decrypting & verifying container...",
+        "[Send2Me OTA][{}] Downloaded {} bytes. Decrypting & verifying container...",
+        short_hwid,
         bytes.len()
     );
 
@@ -585,6 +773,7 @@ pub async fn download_and_stage_update(
     }
 
     let target_ver_owned = target_version.trim().trim_start_matches('v').to_string();
+    let short_hwid_worker = short_hwid.clone();
     let staged_exe = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
         let payload = decrypt_ota_container(&bytes)?;
         verify_windows_pe_payload(&payload)?;
@@ -609,7 +798,11 @@ pub async fn download_and_stage_update(
         let exe_name = current_exe.file_name().ok_or("Cannot resolve exe file name")?;
 
         let staged_exe = exe_dir.join(format!("{}.staged", exe_name.to_string_lossy()));
-        let part_exe = exe_dir.join(format!("{}.staged.part", exe_name.to_string_lossy()));
+        let part_exe = exe_dir.join(format!(
+            "{}.{}.staged.part",
+            exe_name.to_string_lossy(),
+            short_hwid_worker
+        ));
 
         if part_exe.exists() {
             let _ = std::fs::remove_file(&part_exe);

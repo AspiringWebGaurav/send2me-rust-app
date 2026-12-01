@@ -103,6 +103,23 @@ html.no-animations *::after {
   contain: paint;
 }
 
+@keyframes slowFilenameMarquee {
+  0%, 12% {
+    transform: translate3d(0, 0, 0);
+  }
+  48%, 60% {
+    transform: translate3d(calc(-1 * var(--marquee-shift, 0px)), 0, 0);
+  }
+  92%, 100% {
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.filename-marquee-active {
+  animation: slowFilenameMarquee var(--marquee-duration, 8s) linear infinite;
+  will-change: transform;
+}
+
 .ota-progress-track {
   position: absolute;
   inset-inline: 0;

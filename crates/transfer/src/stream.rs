@@ -118,8 +118,8 @@ impl TransferStream {
     /// sending a huge length prefix.
     pub const MAX_CONTROL_MESSAGE_SIZE: usize = 64 * 1024;
 
-    /// High-throughput streaming buffer per chunk task (256 KB L2/L3 cache-aligned).
-    const READ_BUFFER_SIZE: usize = 256 * 1024;
+    /// High-throughput streaming buffer per chunk task (512 KB for heavy concurrent traffic).
+    const READ_BUFFER_SIZE: usize = 512 * 1024;
 
     #[allow(clippy::too_many_arguments)]
     pub async fn send_file_parallel(
@@ -227,6 +227,10 @@ impl TransferStream {
                     .await
                     .map_err(|e| anyhow::anyhow!("Semaphore closed: {}", e))?;
 
+                while pause_flag_clone.load(std::sync::atomic::Ordering::Acquire) {
+                    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+                }
+
                 // Non-blocking: dropping ChunkStarted only affects UI granularity.
                 let _ = progress_tx.try_send(ProgressEvent::ChunkStarted(i, size));
 
@@ -262,8 +266,8 @@ impl TransferStream {
 
                     while bytes_read < size {
                         // Pause loop — respects cooperative pause.
-                        while pause_flag_clone.load(std::sync::atomic::Ordering::Relaxed) {
-                            tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+                        while pause_flag_clone.load(std::sync::atomic::Ordering::Acquire) {
+                            tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
                         }
 
                         let to_read =

@@ -23,6 +23,7 @@ export interface Transfer {
   estimatedTimeRemaining?: number;
   speed?: number; // bytes per second
   parts?: number; // number of parallel chunks
+  cancelReason?: string;
   localStage?: LocalStage;
   localProgress?: number; // 0 to 100 within the current localStage
   localMessage?: string;

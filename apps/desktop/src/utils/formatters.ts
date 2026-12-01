@@ -1,21 +1,11 @@
 export function formatFileSize(bytes: number): string {
-  if (bytes === 0 || isNaN(bytes)) return '0 B';
-  if (bytes < 1024) return `${bytes} B`;
-
-  const kb = bytes / 1024;
-  if (kb < 1024) return `${Math.round(kb)} KB`;
-
-  const mb = kb / 1024;
-  if (mb < 1024) return `${mb.toFixed(1)} MB`;
-
-  const gb = Math.floor(mb / 1024);
-  const remainingMb = mb % 1024;
-
-  if (gb > 0 && remainingMb > 1) {
-    return `${gb} GB ${Math.round(remainingMb)} MB`;
-  }
-
-  return `${(mb / 1024).toFixed(2)} GB`;
+  if (!bytes || bytes <= 0 || !Number.isFinite(bytes)) return '0 B';
+  const k = 1024;
+  const sizes = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(k)), sizes.length - 1);
+  if (i <= 0) return `${Math.round(bytes)} B`;
+  const val = bytes / Math.pow(k, i);
+  return `${val >= 100 ? val.toFixed(1) : val.toFixed(2)} ${sizes[i]}`;
 }
 
 export function formatBitrate(bytesPerSecond: number): string {
@@ -28,10 +18,13 @@ export function formatBitrate(bytesPerSecond: number): string {
 }
 
 export function formatEta(seconds?: number): string {
-  if (seconds === undefined || seconds <= 0) return "";
-  const m = Math.floor(seconds / 60);
-  const s = seconds % 60;
-  if (m > 0) return `${m}m ${s}s left`;
-  return `${s}s left`;
+  if (seconds === undefined || !Number.isFinite(seconds) || seconds <= 0) return "";
+  if (seconds < 60) return `${Math.ceil(seconds)}s left`;
+  if (seconds < 3600) {
+    const mins = Math.ceil(seconds / 60);
+    return `~${mins} min left`;
+  }
+  const hours = Math.ceil(seconds / 3600);
+  return `~${hours} hr left`;
 }
 

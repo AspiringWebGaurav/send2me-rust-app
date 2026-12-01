@@ -1,9 +1,11 @@
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowDownLeft,
   ArrowUpRight,
   CheckCircle2,
+  History,
   Pause,
+  Play,
   Plus,
   Trash2,
   X,
@@ -15,7 +17,71 @@ import { isTransferActive } from '../lib/transferStatus';
 import { formatBitrate, formatEta, formatFileSize } from '../utils/formatters';
 import type { Transfer } from '../models/transfer';
 
-function statusBadge(status: Transfer['status']): { label: string; className: string } {
+function formatElapsed(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
+const MarqueeFileName: React.FC<{ name: string }> = ({ name }) => {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const textRef = useRef<HTMLSpanElement>(null);
+  const [overflowPx, setOverflowPx] = useState(0);
+  const [hovered, setHovered] = useState(false);
+
+  useEffect(() => {
+    const measure = () => {
+      const c = containerRef.current;
+      const t = textRef.current;
+      if (!c || !t) return;
+      const diff = Math.max(0, Math.ceil(t.scrollWidth - c.clientWidth));
+      setOverflowPx(diff);
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    if (containerRef.current) ro.observe(containerRef.current);
+    return () => ro.disconnect();
+  }, [name]);
+
+  const durationSec = Math.max(5, Math.min(18, overflowPx / 22 + 3));
+
+  return (
+    <div
+      ref={containerRef}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      title={name}
+      className="min-w-0 flex-1 overflow-hidden"
+    >
+      <span
+        ref={textRef}
+        style={
+          overflowPx > 2
+            ? ({
+                '--marquee-shift': `${overflowPx}px`,
+                '--marquee-duration': `${durationSec.toFixed(1)}s`,
+              } as React.CSSProperties)
+            : undefined
+        }
+        className={`inline-block whitespace-nowrap text-[12.5px] font-semibold text-zinc-950 dark:text-zinc-50 ${
+          overflowPx > 2 && hovered ? 'filename-marquee-active' : ''
+        }`}
+      >
+        {name}
+      </span>
+    </div>
+  );
+};
+
+function statusBadge(
+  status: Transfer['status'],
+  direction?: Transfer['direction'],
+  cancelReason?: string
+): { label: string; className: string } {
   switch (status) {
     case 'sending':
     case 'receiving':
@@ -33,13 +99,13 @@ function statusBadge(status: Transfer['status']): { label: string; className: st
     case 'preparing':
     case 'queued':
       return {
-        label: status === 'waiting' ? 'Waiting accept' : 'Connecting',
+        label: status === 'waiting' ? 'Request Sent' : 'Connecting',
         className: 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800',
       };
     case 'paused':
       return {
-        label: 'Paused',
-        className: 'bg-zinc-100 text-zinc-700 border-zinc-200 dark:bg-zinc-800 dark:text-zinc-300 dark:border-zinc-700',
+        label: direction === 'incoming' ? 'Paused by sender' : 'Paused',
+        className: 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800',
       };
     case 'completed':
       return {
@@ -48,7 +114,7 @@ function statusBadge(status: Transfer['status']): { label: string; className: st
       };
     case 'cancelled':
       return {
-        label: 'Cancelled',
+        label: cancelReason || 'Cancelled',
         className: 'bg-zinc-100 text-zinc-500 border-zinc-200 dark:bg-zinc-800 dark:text-zinc-400 dark:border-zinc-700',
       };
     case 'failed':
@@ -63,11 +129,19 @@ export const ActiveView: React.FC = () => {
   const activeTransfers = useTransferStore((s) => s.activeTransfers);
   const cancelTransfer = useTransferStore((s) => s.cancelTransfer);
   const pauseTransfer = useTransferStore((s) => s.pauseTransfer);
+  const dismissTransfer = useTransferStore((s) => s.dismissTransfer);
   const clearCompletedTransfers = useTransferStore((s) => s.clearCompletedTransfers);
   const setActiveTab = useNavigationStore((s) => s.setActiveTab);
 
   const liveCount = activeTransfers.filter(isTransferActive).length;
   const hasFinished = activeTransfers.some((t) => !isTransferActive(t));
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (liveCount === 0) return;
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [liveCount]);
 
   return (
     <div className="h-full flex flex-col px-4 py-3 gap-3 overflow-hidden select-none">
@@ -134,17 +208,19 @@ export const ActiveView: React.FC = () => {
           </div>
         ) : (
           activeTransfers.map((t) => {
-            const badge = statusBadge(t.status);
+            const badge = statusBadge(t.status, t.direction, t.cancelReason);
             const active = isTransferActive(t);
             const pct = Math.min(100, Math.max(0, Math.round(t.progress || 0)));
             const isSender = t.direction === 'outgoing';
+            const peerName = t.targetDevice?.name || 'Peer';
+            const isLive = t.status === 'sending' || t.status === 'receiving';
 
             return (
               <div
                 key={t.id}
-                className="border border-zinc-200 dark:border-zinc-800 rounded-md bg-white dark:bg-zinc-900/60 p-3 space-y-2"
+                className="border border-zinc-200 dark:border-zinc-800 rounded-md bg-white dark:bg-zinc-900/60 p-3 space-y-2.5"
               >
-                <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center justify-between gap-3">
                   <div className="flex items-center gap-2.5 min-w-0">
                     <div
                       className={`w-7 h-7 rounded flex items-center justify-center shrink-0 border ${
@@ -159,38 +235,29 @@ export const ActiveView: React.FC = () => {
                         <ArrowDownLeft className="w-3.5 h-3.5" />
                       )}
                     </div>
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="text-[12.5px] font-semibold text-zinc-950 dark:text-zinc-50 truncate">
-                          {t.fileName}
-                        </span>
-                        <span
-                          className={`px-1.5 py-0.5 rounded border text-[9.5px] font-mono-tabular font-semibold uppercase tracking-wider shrink-0 ${badge.className}`}
-                        >
-                          {badge.label}
-                        </span>
-                      </div>
-                      <div className="text-[10.5px] font-mono-tabular text-zinc-500 dark:text-zinc-400 mt-0.5">
-                        {isSender ? 'Sender -> ' : 'Grabber <- '}
-                        <span className="text-zinc-700 dark:text-zinc-300 font-medium">
-                          {t.targetDevice?.name || 'Peer'}
-                        </span>
-                        {' · '}
-                        {formatFileSize(t.bytesTransferred)} / {formatFileSize(t.fileSize)}
-                        {t.parts && t.parts > 1 ? ` · ${t.parts} streams` : ''}
-                      </div>
+                    <div className="min-w-0 flex-1 flex items-center gap-2">
+                      <MarqueeFileName name={t.fileName} />
+                      <span
+                        className={`px-1.5 py-0.5 rounded border text-[9.5px] font-mono-tabular font-semibold uppercase tracking-wider shrink-0 ${badge.className}`}
+                      >
+                        {badge.label}
+                      </span>
                     </div>
                   </div>
 
                   <div className="flex items-center gap-1 shrink-0">
-                    {active && t.status !== 'finalizing' && (
+                    {active && isSender && t.status !== 'finalizing' && (
                       <button
                         type="button"
                         onClick={() => void pauseTransfer(t.id)}
-                        title="Pause transfer"
+                        title={t.status === 'paused' ? 'Resume transfer' : 'Pause transfer'}
                         className="w-7 h-7 rounded border border-zinc-200 dark:border-zinc-700 flex items-center justify-center text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
                       >
-                        <Pause className="w-3 h-3" />
+                        {t.status === 'paused' ? (
+                          <Play className="w-3 h-3" />
+                        ) : (
+                          <Pause className="w-3 h-3" />
+                        )}
                       </button>
                     )}
                     {active ? (
@@ -202,53 +269,177 @@ export const ActiveView: React.FC = () => {
                       >
                         <X className="w-3.5 h-3.5" />
                       </button>
-                    ) : t.status === 'completed' ? (
-                      <CheckCircle2 className="w-4 h-4 text-emerald-500" />
-                    ) : null}
+                    ) : (
+                      <>
+                        {t.status === 'completed' && (
+                          <CheckCircle2 className="w-4 h-4 text-emerald-500 mr-0.5" />
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void dismissTransfer(t.id, true)}
+                          title="Move to History"
+                          className="h-7 px-2 rounded border border-zinc-200 dark:border-zinc-700 flex items-center gap-1 text-[10.5px] font-mono-tabular text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                        >
+                          <History className="w-3 h-3" />
+                          <span>Move</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void dismissTransfer(t.id, false)}
+                          title="Delete from list"
+                          className="w-7 h-7 rounded border border-zinc-200 dark:border-zinc-700 flex items-center justify-center text-zinc-500 hover:text-red-600 hover:border-red-300 dark:hover:border-red-800 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </>
+                    )}
                   </div>
                 </div>
 
-                {/* Progress Bar */}
-                <div className="space-y-1">
-                  <div className="w-full h-1.5 rounded-full bg-zinc-100 dark:bg-zinc-800 overflow-hidden">
-                    <div
-                      className={`h-full transition-all duration-200 ${
-                        t.status === 'failed'
-                          ? 'bg-red-500'
-                          : t.status === 'completed'
-                          ? 'bg-emerald-500'
-                          : 'bg-zinc-900 dark:bg-zinc-100'
-                      }`}
-                      style={{ width: `${pct}%` }}
-                    />
+                {/* 6-Card Symmetric Stats Grid */}
+                <div className="grid grid-cols-3 gap-2">
+                  <div className="px-2.5 py-1.5 rounded border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/60 dark:bg-zinc-950/40 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[9px] font-mono-tabular uppercase tracking-wider text-zinc-400 dark:text-zinc-500">
+                        File Size
+                      </div>
+                      <div className="text-[12px] font-mono-tabular font-semibold text-zinc-900 dark:text-zinc-100 truncate">
+                        {formatFileSize(t.fileSize)}
+                      </div>
+                    </div>
+                    <span className="px-1.5 py-0.5 rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-[9px] font-mono-tabular text-zinc-500 dark:text-zinc-400 shrink-0 uppercase">
+                      {t.parts && t.parts > 1 ? `${t.parts}x` : '1x'}
+                    </span>
                   </div>
-                  <div className="flex items-center justify-between text-[10px] font-mono-tabular text-zinc-500 dark:text-zinc-400">
-                    <span>{pct}%</span>
-                    <span>
-                      {t.speed && t.speed > 0 ? formatBitrate(t.speed) : ''}
-                      {t.speed && t.estimatedTimeRemaining ? ' · ' : ''}
-                      {t.estimatedTimeRemaining ? formatEta(t.estimatedTimeRemaining) : ''}
+
+                  <div className="px-2.5 py-1.5 rounded border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/60 dark:bg-zinc-950/40 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[9px] font-mono-tabular uppercase tracking-wider text-zinc-400 dark:text-zinc-500">
+                        {isSender ? 'Sent' : 'Received'}
+                      </div>
+                      <div className="text-[12px] font-mono-tabular font-semibold text-zinc-900 dark:text-zinc-100 truncate">
+                        {formatFileSize(t.bytesTransferred)}
+                      </div>
+                    </div>
+                    <span className="px-1.5 py-0.5 rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-[9px] font-mono-tabular font-semibold text-zinc-700 dark:text-zinc-300 shrink-0">
+                      {pct}%
+                    </span>
+                  </div>
+
+                  <div className="px-2.5 py-1.5 rounded border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/60 dark:bg-zinc-950/40 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[9px] font-mono-tabular uppercase tracking-wider text-zinc-400 dark:text-zinc-500">
+                        Remaining
+                      </div>
+                      <div className="text-[12px] font-mono-tabular font-semibold text-zinc-900 dark:text-zinc-100 truncate">
+                        {t.status === 'completed'
+                          ? '0 B'
+                          : formatFileSize(Math.max(0, t.fileSize - t.bytesTransferred))}
+                      </div>
+                    </div>
+                    <span className="text-[9px] font-mono-tabular uppercase text-zinc-400 dark:text-zinc-500 shrink-0">
+                      Left
+                    </span>
+                  </div>
+
+                  <div className="px-2.5 py-1.5 rounded border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/60 dark:bg-zinc-950/40 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[9px] font-mono-tabular uppercase tracking-wider text-zinc-400 dark:text-zinc-500">
+                        Transfer Rate
+                      </div>
+                      <div
+                        className={`text-[12px] font-mono-tabular font-semibold truncate ${
+                          isLive && t.speed && t.speed > 0
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-zinc-700 dark:text-zinc-300'
+                        }`}
+                      >
+                        {t.status === 'paused'
+                          ? 'Paused'
+                          : t.speed && t.speed > 0
+                          ? formatBitrate(t.speed)
+                          : '0 Mbps'}
+                      </div>
+                    </div>
+                    <span className="text-[9px] font-mono-tabular text-zinc-500 dark:text-zinc-400 truncate max-w-[70px]">
+                      {isSender ? `-> ${peerName}` : `<- ${peerName}`}
+                    </span>
+                  </div>
+
+                  <div className="px-2.5 py-1.5 rounded border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/60 dark:bg-zinc-950/40 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[9px] font-mono-tabular uppercase tracking-wider text-zinc-400 dark:text-zinc-500">
+                        Time Left
+                      </div>
+                      <div className="text-[12px] font-mono-tabular font-semibold text-zinc-900 dark:text-zinc-100 truncate">
+                        {t.status === 'completed'
+                          ? 'Done'
+                          : t.status === 'paused'
+                          ? 'Paused'
+                          : t.estimatedTimeRemaining && t.estimatedTimeRemaining > 0
+                          ? formatEta(t.estimatedTimeRemaining)
+                          : '--'}
+                      </div>
+                    </div>
+                    <span className="text-[9px] font-mono-tabular uppercase text-zinc-500 dark:text-zinc-400 shrink-0">
+                      {isLive ? 'Live' : badge.label}
+                    </span>
+                  </div>
+
+                  <div className="px-2.5 py-1.5 rounded border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/60 dark:bg-zinc-950/40 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[9px] font-mono-tabular uppercase tracking-wider text-zinc-400 dark:text-zinc-500">
+                        Elapsed
+                      </div>
+                      <div className="text-[12px] font-mono-tabular font-semibold text-zinc-900 dark:text-zinc-100 truncate">
+                        {t.durationMs
+                          ? formatElapsed(t.durationMs)
+                          : t.startedAtLocal && !['connecting', 'waiting', 'preparing', 'queued'].includes(t.status)
+                          ? formatElapsed(nowMs - t.startedAtLocal)
+                          : '0s'}
+                      </div>
+                    </div>
+                    <span className="text-[9px] font-mono-tabular uppercase text-zinc-400 dark:text-zinc-500 shrink-0">
+                      P2P
                     </span>
                   </div>
                 </div>
 
-                {/* Secondary Local Disk Assembly Progress Bar */}
-                {t.localStage && t.localStage !== 'done' && (
-                  <div className="pt-1 border-t border-zinc-100 dark:border-zinc-800/80 space-y-1">
-                    <div className="flex items-center justify-between text-[10px] font-mono-tabular text-indigo-600 dark:text-indigo-400">
-                      <span className="uppercase font-semibold">
-                        {t.localMessage || `Local ${t.localStage}...`}
-                      </span>
-                      <span>{Math.round(t.localProgress || 0)}%</span>
-                    </div>
-                    <div className="w-full h-1 rounded-full bg-indigo-100 dark:bg-indigo-950/60 overflow-hidden">
-                      <div
-                        className="h-full bg-indigo-500 transition-all duration-150"
-                        style={{ width: `${Math.min(100, Math.round(t.localProgress || 0))}%` }}
-                      />
-                    </div>
+                {/* Single Animated Progress Bar with Percentage */}
+                <div className="w-full h-5 rounded-full bg-zinc-100 dark:bg-zinc-800/90 overflow-hidden relative flex items-center">
+                  <div
+                    className={`h-full rounded-full relative overflow-hidden transition-[width] duration-300 ease-out ${
+                      t.status === 'failed'
+                        ? 'bg-red-500'
+                        : t.status === 'paused'
+                        ? 'bg-amber-500'
+                        : t.status === 'completed'
+                        ? 'bg-emerald-500'
+                        : isLive
+                        ? 'bg-gradient-to-r from-emerald-600 via-emerald-500 to-teal-400 shadow-[0_0_14px_rgba(16,185,129,0.5)]'
+                        : 'bg-zinc-900 dark:bg-zinc-100'
+                    }`}
+                    style={{ width: `${pct}%` }}
+                  >
+                    {isLive && pct > 0 && (
+                      <div className="absolute inset-0 w-1/2 bg-gradient-to-r from-transparent via-white/40 to-transparent animate-shimmer-sweep pointer-events-none" />
+                    )}
                   </div>
-                )}
+                  <div className="absolute inset-0 flex items-center justify-between px-2.5 pointer-events-none text-[10px] font-mono-tabular font-bold">
+                    <span
+                      className={
+                        pct >= 12
+                          ? 'text-white drop-shadow-[0_1px_1px_rgba(0,0,0,0.45)]'
+                          : 'text-zinc-700 dark:text-zinc-200'
+                      }
+                    >
+                      {pct}%
+                    </span>
+                    <span className="text-zinc-500 dark:text-zinc-400 uppercase tracking-wider text-[9px]">
+                      {isLive ? (isSender ? 'Sending' : 'Receiving') : badge.label}
+                    </span>
+                  </div>
+                </div>
               </div>
             );
           })

@@ -37,7 +37,11 @@ impl IgnoreCache {
 
     pub async fn ignore_temporarily(&self, path: PathBuf, duration: Duration) {
         let mut cache = self.paths.write().await;
-        cache.insert(path, Instant::now() + duration);
+        let now = Instant::now();
+        if cache.len() > 256 {
+            cache.retain(|_, exp| *exp > now);
+        }
+        cache.insert(path, now + duration);
     }
 
     pub async fn is_ignored(&self, path: &Path) -> bool {
@@ -112,20 +116,6 @@ impl FolderWatcher {
                     }
                 };
 
-fn is_system_temp_file(path: &Path) -> bool {
-    let name = match path.file_name().and_then(|n| n.to_str()) {
-        Some(n) => n,
-        None => return false,
-    };
-    name.contains(".sync.tmp")
-        || name.starts_with("unconfirmed_transfer_")
-        || name.ends_with(".send2me.secret")
-        || name.starts_with("~$")
-        || name.eq_ignore_ascii_case("desktop.ini")
-        || name.eq_ignore_ascii_case("thumbs.db")
-        || name.eq_ignore_ascii_case(".ds_store")
-}
-
                 tokio::select! {
                     res_opt = rx.recv() => {
                         match res_opt {
@@ -135,16 +125,18 @@ fn is_system_temp_file(path: &Path) -> bool {
                                         if event.paths.len() == 2 {
                                             let old_path = event.paths[0].clone();
                                             let new_path = event.paths[1].clone();
-                                            if !is_system_temp_file(&old_path)
-                                                && !is_system_temp_file(&new_path)
+                                            if !crate::is_ignored_sync_file(&old_path)
+                                                && !crate::is_ignored_sync_file(&new_path)
                                                 && !cache.is_ignored(&old_path).await
                                                 && !cache.is_ignored(&new_path).await
                                             {
+                                                pending_events.remove(&old_path);
+                                                pending_events.remove(&new_path);
                                                 let _ = event_tx.send(SyncEvent::Renamed(old_path, new_path)).await;
                                             }
                                         } else {
                                             for path in event.paths {
-                                                if !is_system_temp_file(&path) && !cache.is_ignored(&path).await {
+                                                if !crate::is_ignored_sync_file(&path) && !cache.is_ignored(&path).await {
                                                     pending_events.insert(path, (Instant::now(), 0));
                                                 }
                                             }
@@ -152,14 +144,15 @@ fn is_system_temp_file(path: &Path) -> bool {
                                     }
                                     notify::EventKind::Create(_) | notify::EventKind::Modify(_) => {
                                         for path in event.paths {
-                                            if !is_system_temp_file(&path) && !cache.is_ignored(&path).await {
+                                            if !crate::is_ignored_sync_file(&path) && !cache.is_ignored(&path).await {
                                                 pending_events.insert(path, (Instant::now(), 0));
                                             }
                                         }
                                     }
                                     notify::EventKind::Remove(_) => {
                                         for path in event.paths {
-                                            if !is_system_temp_file(&path) && !cache.is_ignored(&path).await {
+                                            pending_events.remove(&path);
+                                            if !crate::is_ignored_sync_file(&path) && !cache.is_ignored(&path).await {
                                                 let _ = event_tx.send(SyncEvent::Deleted(path)).await;
                                             }
                                         }
@@ -190,25 +183,33 @@ fn is_system_temp_file(path: &Path) -> bool {
                             let retry_clone = retry_tx.clone();
                             
                             tokio::spawn(async move {
-                                match tokio::fs::File::open(&p).await {
-                                    Ok(_) => {
-                                        let _ = tx_clone.send(SyncEvent::Modified(p)).await;
+                                match tokio::fs::metadata(&p).await {
+                                    Ok(meta) if meta.is_dir() => {
+                                        // Directory mtime/create events don't carry file bytes.
                                     }
+                                    Ok(_) => match tokio::fs::File::open(&p).await {
+                                        Ok(_) => {
+                                            let _ = tx_clone.send(SyncEvent::Modified(p)).await;
+                                        }
+                                        Err(_) => {
+                                            let next_retry = retries + 1;
+                                            if next_retry < MAX_FILE_OPEN_RETRIES {
+                                                tokio::time::sleep(Duration::from_millis(500)).await;
+                                                let _ = retry_clone.send((p, next_retry)).await;
+                                            } else {
+                                                tracing::warn!("File open retries exhausted, emitting Modified for {:?}", p);
+                                                let _ = tx_clone.send(SyncEvent::Modified(p)).await;
+                                            }
+                                        }
+                                    },
                                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                                         let _ = tx_clone.send(SyncEvent::Deleted(p)).await;
                                     }
                                     Err(_) => {
-                                        // File is locked or inaccessible. Retry up to
-                                        // MAX_FILE_OPEN_RETRIES times, then emit as
-                                        // Modified anyway — the downstream hash check
-                                        // will detect stale data.
                                         let next_retry = retries + 1;
                                         if next_retry < MAX_FILE_OPEN_RETRIES {
                                             tokio::time::sleep(Duration::from_millis(500)).await;
                                             let _ = retry_clone.send((p, next_retry)).await;
-                                        } else {
-                                            tracing::warn!("File open retries exhausted, emitting Modified for {:?}", p);
-                                            let _ = tx_clone.send(SyncEvent::Modified(p)).await;
                                         }
                                     }
                                 }

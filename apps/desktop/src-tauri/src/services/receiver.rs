@@ -86,6 +86,7 @@ struct TransferState {
 
     bytes_received: AtomicU64,
     chunks_completed: AtomicU32,
+    paused: AtomicBool,
     cancelled: AtomicBool,
     failed: AtomicBool,
     failure_reason: Mutex<Option<String>>,
@@ -135,6 +136,7 @@ impl TransferState {
 #[derive(Clone, Default)]
 struct ConnectionState {
     transfers: Arc<RwLock<std::collections::HashMap<String, Arc<TransferState>>>>,
+    connection: Option<iroh::net::endpoint::Connection>,
 }
 
 /// RAII guard that unconditionally cleans up transfer resources.
@@ -190,24 +192,6 @@ impl Drop for CleanupGuard {
         let auto_resume = self.auto_resume;
 
         tauri::async_runtime::spawn(async move {
-            if !cancelled && auto_resume {
-                tracing::info!("CleanupGuard: transfer {} failed, but auto-resume is enabled. Preserving temp file.", id);
-            } else {
-                // Aggressively attempt to delete the temp file for up to 60s
-                // in case it is temporarily locked by Windows Defender.
-                for _ in 0..60 {
-                    match tokio::fs::remove_file(&tmp).await {
-                        Ok(()) => break,
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-                        Err(_) => tokio::time::sleep(std::time::Duration::from_secs(1)).await,
-                    }
-                }
-            }
-
-            // Also remove the final path if we managed to create it (edge case:
-            // rename half-succeeded, then a later step failed).
-            let _ = tokio::fs::metadata(&final_path).await.ok();
-
             let status = if cancelled {
                 TransferStatus::Cancelled
             } else {
@@ -216,8 +200,12 @@ impl Drop for CleanupGuard {
             {
                 let mut reg = registry.write().await;
                 if let Some(mut t) = reg.remove(&id) {
-                    t.status = status.clone();
-                    let _ = app.emit("transfer-progress", t);
+                    if t.status != status {
+                        t.status = status.clone();
+                        t.speed = 0;
+                        t.estimated_time_remaining = 0;
+                        let _ = app.emit("transfer-progress", t);
+                    }
                 } else {
                     // If it was never in the registry, still emit a terminal
                     // event so the UI can react.
@@ -237,6 +225,11 @@ impl Drop for CleanupGuard {
                             os: "Unknown".into(),
                         },
                         parts: 0,
+                        cancel_reason: if cancelled {
+                            Some("Transfer canceled".to_string())
+                        } else {
+                            None
+                        },
                         last_update_time: Instant::now(),
                         last_bytes: 0,
                     };
@@ -245,6 +238,22 @@ impl Drop for CleanupGuard {
             }
 
             conn_state.transfers.write().await.remove(&id);
+            super::transfer_service::unregister_incoming_cancel(&id).await;
+
+            // Always remove partial .send2me.secret temp file on cancel/failure
+            // so orphaned temp files never accumulate in the receive folder.
+            let _ = auto_resume;
+            for _ in 0..60 {
+                match tokio::fs::remove_file(&tmp).await {
+                    Ok(()) => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
+                }
+            }
+
+            // Also remove the final path if we managed to create it (edge case:
+            // rename half-succeeded, then a later step failed).
+            let _ = tokio::fs::metadata(&final_path).await.ok();
         });
     }
 }
@@ -262,6 +271,7 @@ pub async fn handle_incoming_connection(
 ) {
     let conn_state = ConnectionState {
         transfers: Arc::new(RwLock::new(std::collections::HashMap::new())),
+        connection: Some(connection.clone()),
     };
 
     // Watcher: when the QUIC connection closes for any reason, mark every
@@ -592,11 +602,11 @@ async fn start_incoming_transfer(
         }
         
         // 4. Optional user prompt for manual transfers
+        // Show the prompt even if default save_dir is low on space so the user can pick another Folder.
         let mut accepted = true;
         let mut destination_dir = save_dir.clone();
-        let has_space = has_enough_space(&save_dir, meta.file_size);
-        
-        if has_space && !settings.auto_accept_transfers {
+
+        if !settings.auto_accept_transfers {
             let (prompt_tx, prompt_rx) = oneshot::channel();
             {
                 let prompts_arc = app.state::<AppState>().transfer_prompts.clone();
@@ -620,6 +630,7 @@ async fn start_incoming_transfer(
                     os: "Unknown".into(),
                 },
                 parts: meta.chunk_count as u32,
+                cancel_reason: None,
                 last_update_time: Instant::now(),
                 last_bytes: 0,
             };
@@ -643,8 +654,21 @@ async fn start_incoming_transfer(
         (accepted, destination_dir)
     };
 
-    let has_space = has_enough_space(&destination_dir, meta.file_size);
+    let (has_space, avail_bytes) = check_disk_space(&destination_dir, meta.file_size);
     if !accepted || !has_space {
+        if accepted && !has_space {
+            let _ = app.emit(
+                "insufficient-disk-space",
+                serde_json::json!({
+                    "transferId": meta.transfer_id,
+                    "fileName": safe_file_name,
+                    "requiredBytes": meta.file_size,
+                    "availableBytes": avail_bytes.unwrap_or(0),
+                    "destinationPath": destination_dir.to_string_lossy(),
+                    "role": "receiver",
+                }),
+            );
+        }
         send_pre_flight(&mut send_stream, accepted, has_space, true).await?;
         return Ok(());
     }
@@ -710,6 +734,7 @@ async fn start_incoming_transfer(
         final_path: final_path.clone(),
         bytes_received: AtomicU64::new(0),
         chunks_completed: AtomicU32::new(0),
+        paused: AtomicBool::new(false),
         cancelled: AtomicBool::new(false),
         failed: AtomicBool::new(false),
         failure_reason: Mutex::new(None),
@@ -721,6 +746,22 @@ async fn start_incoming_transfer(
         .write()
         .await
         .insert(meta.transfer_id.clone(), state.clone());
+
+    if let Some(conn) = conn_state.connection.clone() {
+        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+        super::transfer_service::register_incoming_cancel(
+            meta.transfer_id.clone(),
+            cancel_tx,
+            conn,
+        )
+        .await;
+        let state_cancel = state.clone();
+        tokio::spawn(async move {
+            if cancel_rx.changed().await.is_ok() && *cancel_rx.borrow() {
+                state_cancel.mark_cancelled();
+            }
+        });
+    }
 
     let initial_transfer = Transfer {
         id: meta.transfer_id.clone(),
@@ -738,6 +779,7 @@ async fn start_incoming_transfer(
             os: "Unknown".into(),
         },
         parts: meta.chunk_count as u32,
+        cancel_reason: None,
         last_update_time: Instant::now(),
         last_bytes: 0,
     };
@@ -911,6 +953,7 @@ async fn run_transfer(
                     os: "Unknown".into(),
                 },
                 parts: state.chunk_count,
+                cancel_reason: None,
                 last_update_time: Instant::now(),
                 last_bytes: state.file_size,
             };
@@ -933,6 +976,7 @@ async fn run_transfer(
                 status: "completed".into(),
                 timestamp: chrono::Local::now().to_rfc3339(),
                 duration_seconds: transfer_start.elapsed().as_secs(),
+                file_path: Some(state.final_path.to_string_lossy().into_owned()),
             });
             tracing::info!(
                 "receive complete: {} → {}",
@@ -959,6 +1003,7 @@ async fn run_transfer(
                 
                 let meta_owned = meta.clone();
                 if !base_dir_str.is_empty() {
+                    let final_path_sync = state.final_path.clone();
                     tokio::task::spawn_blocking(move || {
                         if let Ok(folder_id) = db.upsert_folder(&base_dir_str, "bonded") {
                             let record = sync::manifest::FileRecord {
@@ -969,6 +1014,7 @@ async fn run_transfer(
                                 revision: meta_owned.revision,
                                 size: state.file_size,
                                 is_deleted: false,
+                                modified_ns: sync::read_mtime_ns(&final_path_sync),
                             };
                             if let Err(e) = db.upsert_file(&record) {
                                 tracing::error!("Failed to update local manifest for synced file: {}", e);
@@ -1008,16 +1054,25 @@ fn spawn_network_progress_task(
                 break;
             }
             let bytes = state.bytes_received.load(Ordering::Relaxed);
+            let is_paused = state.paused.load(Ordering::SeqCst);
             let now = Instant::now();
             let elapsed = now.saturating_duration_since(last_tick).as_secs_f64().max(0.001);
-            let speed = ((bytes.saturating_sub(last_bytes)) as f64 / elapsed) as u64;
+            let speed = if is_paused {
+                0
+            } else {
+                ((bytes.saturating_sub(last_bytes)) as f64 / elapsed) as u64
+            };
             let progress = if state.file_size > 0 {
                 (bytes as f64 / state.file_size as f64) * 100.0
             } else {
                 100.0
             };
             let remaining = state.file_size.saturating_sub(bytes);
-            let eta = remaining.checked_div(speed).unwrap_or(0);
+            let eta = if is_paused {
+                0
+            } else {
+                remaining.checked_div(speed).unwrap_or(0)
+            };
 
             let t = Transfer {
                 id: state.id.clone(),
@@ -1025,7 +1080,11 @@ fn spawn_network_progress_task(
                 file_size: state.file_size,
                 bytes_transferred: bytes,
                 progress: progress.min(100.0),
-                status: TransferStatus::Receiving,
+                status: if is_paused {
+                    TransferStatus::Paused
+                } else {
+                    TransferStatus::Receiving
+                },
                 speed,
                 estimated_time_remaining: eta,
                 direction: "incoming".into(),
@@ -1035,6 +1094,7 @@ fn spawn_network_progress_task(
                     os: "Unknown".into(),
                 },
                 parts: state.chunk_count,
+                cancel_reason: None,
                 last_update_time: now,
                 last_bytes: bytes,
             };
@@ -1139,6 +1199,7 @@ async fn run_finalization(
             os: "Unknown".into(),
         },
         parts: state.chunk_count,
+        cancel_reason: None,
         last_update_time: Instant::now(),
         last_bytes: state.file_size,
     };
@@ -1315,6 +1376,20 @@ async fn handle_uni_stream(
             if let Some(state) = conn_state.transfers.read().await.get(&transfer_id).cloned() {
                 state.mark_cancelled();
             }
+            // Immediately reflect cancellation in registry & UI without waiting for disk cleanup.
+            let registry = app.state::<AppState>().transfer_manager.registry();
+            let mut reg = registry.write().await;
+            if let Some(mut t) = reg.get(&transfer_id).cloned() {
+                t.status = TransferStatus::Cancelled;
+                t.cancel_reason = Some("Transfer canceled by sender".to_string());
+                t.speed = 0;
+                t.estimated_time_remaining = 0;
+                reg.insert(transfer_id.clone(), t.clone());
+                drop(reg);
+                let _ = app.emit("transfer-progress", t);
+            } else {
+                drop(reg);
+            }
             // Also drop any pending prompt so the receiver-side dialog closes.
             let prompts_arc = app.state::<AppState>().transfer_prompts.clone();
             if prompts_arc.lock().await.remove(&transfer_id).is_some() {
@@ -1322,9 +1397,34 @@ async fn handle_uni_stream(
             }
             Ok(())
         }
-        StreamMessage::PauseTransfer { .. } | StreamMessage::ResumeTransfer { .. } => {
-            // Receiver-side pause/resume is a UI-only concept for the sender;
-            // there is no local action needed here. Silently accept.
+        StreamMessage::PauseTransfer { transfer_id } => {
+            if let Some(state) = conn_state.transfers.read().await.get(&transfer_id).cloned() {
+                state.paused.store(true, Ordering::SeqCst);
+            }
+            let registry = app.state::<AppState>().transfer_manager.registry();
+            let mut reg = registry.write().await;
+            if let Some(mut t) = reg.get(&transfer_id).cloned() {
+                t.status = TransferStatus::Paused;
+                t.speed = 0;
+                t.estimated_time_remaining = 0;
+                reg.insert(transfer_id.clone(), t.clone());
+                drop(reg);
+                let _ = app.emit("transfer-progress", t);
+            }
+            Ok(())
+        }
+        StreamMessage::ResumeTransfer { transfer_id } => {
+            if let Some(state) = conn_state.transfers.read().await.get(&transfer_id).cloned() {
+                state.paused.store(false, Ordering::SeqCst);
+            }
+            let registry = app.state::<AppState>().transfer_manager.registry();
+            let mut reg = registry.write().await;
+            if let Some(mut t) = reg.get(&transfer_id).cloned() {
+                t.status = TransferStatus::Receiving;
+                reg.insert(transfer_id.clone(), t.clone());
+                drop(reg);
+                let _ = app.emit("transfer-progress", t);
+            }
             Ok(())
         }
         _ => Ok(()),
@@ -1367,9 +1467,9 @@ async fn handle_chunk_stream(
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        std_opts.share_mode(3); // FILE_SHARE_READ | FILE_SHARE_WRITE
+        std_opts.share_mode(7); // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
     }
-    let mut file = tokio::fs::OpenOptions::from(std_opts)
+    let mut raw_file = tokio::fs::OpenOptions::from(std_opts)
         .open(&state.tmp_path)
         .await
         .map_err(|e| {
@@ -1379,11 +1479,13 @@ async fn handle_chunk_stream(
         })?;
 
     use tokio::io::AsyncSeekExt;
-    file.seek(std::io::SeekFrom::Start(header.start_offset))
+    raw_file
+        .seek(std::io::SeekFrom::Start(header.start_offset))
         .await?;
+    let mut file = tokio::io::BufWriter::with_capacity(512 * 1024, raw_file);
 
     let mut hasher = blake3::Hasher::new();
-    let mut buffer = vec![0u8; 256 * 1024];
+    let mut buffer = vec![0u8; 512 * 1024];
     let mut bytes_read: u64 = 0;
     while bytes_read < header.chunk_size {
         if state.is_terminal() {
@@ -1391,7 +1493,15 @@ async fn handle_chunk_stream(
         }
         let to_read =
             std::cmp::min(buffer.len() as u64, header.chunk_size - bytes_read) as usize;
-        match recv_stream.read(&mut buffer[..to_read]).await {
+        let read_res = tokio::select! {
+            biased;
+            _ = state.terminated.notified() => {
+                drop(file);
+                return Ok(());
+            }
+            res = recv_stream.read(&mut buffer[..to_read]) => res,
+        };
+        match read_res {
             Ok(Some(n)) => {
                 if n == 0 {
                     break;
@@ -1516,42 +1626,111 @@ fn sanitize_filename(name: &str) -> Option<String> {
 }
 
 fn resolve_downloads_dir(raw: &str) -> PathBuf {
-    let mut s = raw.to_string();
-    if s.starts_with("~/") || s.starts_with("~\\") {
-        if let Some(mut home) = dirs::home_dir() {
-            home.push(&s[2..]);
-            return home;
-        }
-    }
-    if s.is_empty() {
-        s = dirs::download_dir()
-            .unwrap_or_else(|| dirs::home_dir().unwrap_or_default())
-            .to_string_lossy()
-            .into_owned();
-    }
-    PathBuf::from(s)
+    super::settings_service::resolve_receive_folder_path(raw)
 }
 
-fn has_enough_space(dir: &Path, needed: u64) -> bool {
-    let disks = sysinfo::Disks::new_with_refreshed_list();
-    let mut best_match: Option<u64> = None;
-    for disk in &disks {
-        let mount = disk.mount_point().to_string_lossy();
-        if dir.to_string_lossy().starts_with(mount.as_ref()) {
-            match best_match {
-                None => best_match = Some(disk.available_space()),
-                Some(prev) if mount.len() > prev.to_string().len() => {
-                    // Prefer the deepest matching mount (Linux nested mounts).
-                    best_match = Some(disk.available_space());
+/// Sweeps any orphaned `*.send2me.secret` temp files left behind by prior crashes or cancellations.
+pub fn sweep_orphaned_temp_files(downloads_folder: &str) {
+    let mut dirs_to_scan = vec![resolve_downloads_dir(downloads_folder)];
+    let default_dir = super::settings_service::resolve_default_download_directory();
+    if !dirs_to_scan.iter().any(|d| d == &default_dir) {
+        dirs_to_scan.push(default_dir);
+    }
+    if let Some(dl) = dirs::download_dir() {
+        if !dirs_to_scan.iter().any(|d| d == &dl) {
+            dirs_to_scan.push(dl);
+        }
+    }
+
+    for dir in dirs_to_scan {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if name.ends_with(TMP_EXTENSION) {
+                        if let Err(e) = std::fs::remove_file(&path) {
+                            tracing::debug!("Could not remove orphaned temp {}: {}", path.display(), e);
+                        } else {
+                            tracing::info!("Swept orphaned temp file: {}", path.display());
+                        }
+                    }
                 }
-                _ => {}
             }
         }
     }
-    match best_match {
-        Some(avail) => avail.saturating_sub(DISK_SAFETY_MARGIN_BYTES) >= needed,
-        None => true, // couldn't determine — don't block the transfer.
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskSpaceInfo {
+    pub path: String,
+    pub available_bytes: u64,
+    pub safety_margin_bytes: u64,
+    pub usable_bytes: u64,
+    pub known: bool,
+}
+
+fn normalize_path_for_mount_match(p: &Path) -> String {
+    let raw = p.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    #[cfg(target_os = "windows")]
+    {
+        stripped.replace('/', "\\").to_ascii_lowercase()
     }
+    #[cfg(not(target_os = "windows"))]
+    {
+        stripped.to_string()
+    }
+}
+
+pub fn available_space_for_dir(dir: &Path) -> Option<u64> {
+    let target_canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let target_norm = normalize_path_for_mount_match(&target_canon);
+
+    let disks = sysinfo::Disks::new_with_refreshed_list();
+    let mut best_mount_len: usize = 0;
+    let mut best_avail: Option<u64> = None;
+
+    for disk in &disks {
+        let mount_norm = normalize_path_for_mount_match(disk.mount_point());
+        if !mount_norm.is_empty() && target_norm.starts_with(&mount_norm) {
+            if mount_norm.len() >= best_mount_len {
+                best_mount_len = mount_norm.len();
+                best_avail = Some(disk.available_space());
+            }
+        }
+    }
+    best_avail
+}
+
+fn check_disk_space(dir: &Path, needed: u64) -> (bool, Option<u64>) {
+    match available_space_for_dir(dir) {
+        Some(avail) => (avail.saturating_sub(DISK_SAFETY_MARGIN_BYTES) >= needed, Some(avail)),
+        None => (true, None), // couldn't determine — don't block the transfer.
+    }
+}
+
+#[tauri::command]
+pub fn get_disk_space_info(path: Option<String>) -> Result<DiskSpaceInfo, String> {
+    let settings = crate::services::settings_service::get_settings();
+    let target = match path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => resolve_downloads_dir(p),
+        None => resolve_downloads_dir(&settings.downloads_folder),
+    };
+    let avail = available_space_for_dir(&target);
+    let known = avail.is_some();
+    let available_bytes = avail.unwrap_or(0);
+    let usable_bytes = available_bytes.saturating_sub(DISK_SAFETY_MARGIN_BYTES);
+    Ok(DiskSpaceInfo {
+        path: target.to_string_lossy().into_owned(),
+        available_bytes,
+        safety_margin_bytes: DISK_SAFETY_MARGIN_BYTES,
+        usable_bytes,
+        known,
+    })
 }
 
 /// Given a desired path, return either it (if free) or `<stem> (N).<ext>` for the first free N.

@@ -14,9 +14,19 @@ impl NetworkManager {
     pub async fn new(pairing_code: String) -> anyhow::Result<Self> {
         let secret_key = Self::load_or_generate_key()?;
         
+        let mut transport = iroh::net::endpoint::TransportConfig::default();
+        transport.keep_alive_interval(Some(std::time::Duration::from_secs(5)));
+        if let Ok(idle) = std::time::Duration::from_secs(60).try_into() {
+            transport.max_idle_timeout(Some(idle));
+        }
+        transport.stream_receive_window((8u32 * 1024 * 1024).into());
+        transport.receive_window((32u32 * 1024 * 1024).into());
+        transport.send_window(32 * 1024 * 1024);
+
         let endpoint = Endpoint::builder()
             .alpns(vec![b"send2me/1".to_vec(), b"send2me-sync/1".to_vec(), b"send2me-drive/1".to_vec()])
             .secret_key(secret_key)
+            .transport_config(transport)
             .discovery_n0()
             .discovery_local_network()
             .bind()
@@ -158,7 +168,11 @@ impl NetworkManager {
                     }).await.unwrap_or(false);
 
                     if success {
-                        break;
+                        // Refresh DHT record every 25 minutes so long-running sessions stay reachable.
+                        tokio::time::sleep(tokio::time::Duration::from_secs(25 * 60)).await;
+                        attempts = 0;
+                        backoff = 2;
+                        continue;
                     }
                 } else {
                     tracing::error!("Failed to sign pkarr packet");

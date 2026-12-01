@@ -34,3 +34,13 @@ opt-level = 2
 
 [profile.dev.package.aes-gcm]
 opt-level = 3
+
+# Fast, low-SSD-wear profile for incremental OTA binary pushes (1:1 Downex)
+[profile.ota]
+inherits = "release"
+lto = "off"
+opt-level = 2
+codegen-units = 32
+incremental = true
+debug = 0
+strip = "debuginfo"

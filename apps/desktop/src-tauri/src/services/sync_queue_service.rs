@@ -157,8 +157,21 @@ pub fn spawn(
                             new_relative_path: if is_rename_clone { Some(file_meta_clone.relative_path.clone()) } else { None },
                         });
 
-                        let file_size = if is_delete_clone || is_rename_clone { 0 } else { file_meta_clone.size };
-                        let op_id = uuid::Uuid::new_v4().to_string();
+                        let file_size = if is_delete_clone || is_rename_clone {
+                            0
+                        } else {
+                            if !absolute_path_clone.exists() {
+                                tracing::info!(
+                                    "SyncQueue: source {} disappeared before dispatch, skipping",
+                                    absolute_path_clone.display()
+                                );
+                                return Ok(());
+                            }
+                            std::fs::metadata(&absolute_path_clone)
+                                .map(|m| m.len())
+                                .unwrap_or(file_meta_clone.size)
+                        };
+                        let tx_log_id = uuid::Uuid::new_v4().to_string();
 
                         if is_delete_clone || is_rename_clone {
                             // Send control message only
@@ -269,6 +282,17 @@ pub fn spawn(
                                 sync_metadata,
                             ).await {
                                 tracing::error!("Sync transfer failed to peer {}: {}", target_id, e);
+                                let _ = app_clone.emit(
+                                    "folder_sync_transfer_progress",
+                                    serde_json::json!({
+                                        "op_id": op_id,
+                                        "file_name": file_meta_clone.relative_path,
+                                        "direction": "Upload",
+                                        "progress_percent": 0.0,
+                                        "speed_bps": 0,
+                                        "status": "Failed"
+                                    }),
+                                );
                                 return Err(anyhow::anyhow!("Transfer failed: {}", e));
                             }
                         }
@@ -278,7 +302,7 @@ pub fn spawn(
                         let speed_bps = (file_size * 1000).checked_div(duration_ms).unwrap_or(0);
 
                         let tx_record = SyncTransactionRecord {
-                            op_id: op_id.clone(),
+                            op_id: tx_log_id,
                             timestamp: Utc::now().timestamp(),
                             direction: "Upload".to_string(),
                             file_name: file_name_clone,

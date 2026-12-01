@@ -72,6 +72,31 @@ function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && Boolean((window as any).__TAURI_INTERNALS__);
 }
 
+async function resolveMachineIdAsync(): Promise<string> {
+  if (cachedMachineId && cachedMachineId !== 's2m-client') return cachedMachineId;
+  if (isTauriRuntime()) {
+    try {
+      const hwid = await invoke<string>('cmd_get_silicon_hardware_id');
+      if (hwid) {
+        cachedMachineId = hwid;
+        return hwid;
+      }
+    } catch {}
+  }
+  return getOrCreateMachineId();
+}
+
+function computeMachineStaggerMs(machineId: string): number {
+  let hash = 2166136261;
+  for (let i = 0; i < machineId.length; i++) {
+    hash ^= machineId.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const base = Math.abs(hash) % 900;
+  const jitter = Math.floor(Math.random() * 450);
+  return 250 + base + jitter;
+}
+
 function getOrCreateMachineId(): string {
   if (cachedMachineId) return cachedMachineId;
   try {
@@ -122,7 +147,7 @@ export function hasActiveFileTransfers(): boolean {
   try {
     const transfers = useTransferStore.getState().activeTransfers;
     return transfers.some(
-      (t: any) => !['cancelled', 'failed', 'completed'].includes(t.status)
+      (t: any) => !['cancelled', 'failed', 'completed', 'paused'].includes(t.status)
     );
   } catch {
     return false;
@@ -135,7 +160,7 @@ async function hasActiveFileTransfersAsync(): Promise<boolean> {
     const active = await invoke<Array<{ status?: string }>>('get_active_transfers');
     if (Array.isArray(active)) {
       return active.some(
-        (t) => !['cancelled', 'failed', 'completed'].includes(t?.status || '')
+        (t) => !['cancelled', 'failed', 'completed', 'paused'].includes(t?.status || '')
       );
     }
   } catch {}
@@ -293,6 +318,7 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => {
     initUpdateBootstrap: async () => {
       if (!bootstrapPromise) {
         bootstrapPromise = (async () => {
+          await resolveMachineIdAsync();
           try {
             const boot = await invoke<UpdateBootstrapInfo>('cmd_get_update_bootstrap');
             if (boot?.currentVersion) {
@@ -457,6 +483,15 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => {
             return;
           }
 
+          if (
+            !activeCheckIsManual &&
+            typeof document !== 'undefined' &&
+            document.visibilityState !== 'visible'
+          ) {
+            set({ isChecking: false, isManualCheck: false, status: 'idle' });
+            return;
+          }
+
           // Check if verified update is already staged on disk
           let alreadyStaged = false;
           try {
@@ -490,6 +525,11 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => {
 
           // Hold UPDATE AVAILABLE visibly for 3 seconds (1:1 Downex parity)
           await delay(AVAILABLE_HOLD_MS);
+
+          if (!activeCheckIsManual) {
+            const staggerMs = computeMachineStaggerMs(machineId);
+            await delay(staggerMs);
+          }
 
           await get().downloadAndApplyUpdate(manifest);
         } catch (err: any) {
@@ -534,14 +574,32 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => {
         return;
       }
 
+      const machineId = await resolveMachineIdAsync();
       set({ status: 'downloading', progress: 1, errorMessage: null });
 
       let streamedPct = 1;
       let wireFinished = false;
+      let activeSessionId: string | null = null;
       let unlistenProgress: (() => void) | undefined;
       try {
-        unlistenProgress = await listen<number>('update-download-progress', (event) => {
-          const next = typeof event.payload === 'number' ? Math.round(event.payload) : 0;
+        unlistenProgress = await listen<{
+          percentage?: number;
+          machineId?: string;
+          sessionId?: string;
+        }>('ota-download-progress', (event) => {
+          const payload = event.payload;
+          if (!payload) return;
+          if (payload.machineId && payload.machineId !== machineId) {
+            return;
+          }
+          if (payload.sessionId) {
+            if (!activeSessionId) {
+              activeSessionId = payload.sessionId;
+            } else if (payload.sessionId !== activeSessionId) {
+              return;
+            }
+          }
+          const next = typeof payload.percentage === 'number' ? Math.round(payload.percentage) : 0;
           if (next >= 100) {
             streamedPct = 100;
             wireFinished = true;
@@ -573,22 +631,10 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => {
 
           if (displayedFloat < targetPct) {
             const lag = targetPct - displayedFloat;
-            let step: number;
-            if (wireFinished) {
-              step = Math.max(0.65, lag / 45);
-            } else if (lag > 25) {
-              step = lag * 0.08;
-            } else if (lag > 6) {
-              step = lag * 0.12;
-            } else {
-              step = Math.max(0.25, lag * 0.2);
-            }
+            const step = wireFinished
+              ? Math.max(1.2, lag / 18)
+              : Math.max(0.35, lag * 0.25);
             displayedFloat = Math.min(targetPct, displayedFloat + step);
-          } else if (!wireFinished && displayedFloat < 99) {
-            const microCeiling = Math.min(99, targetPct + 0.85);
-            if (displayedFloat < microCeiling) {
-              displayedFloat += 0.025;
-            }
           }
 
           const nextInt = Math.min(100, Math.max(1, Math.floor(displayedFloat)));

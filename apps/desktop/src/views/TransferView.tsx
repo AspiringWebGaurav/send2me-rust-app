@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
@@ -50,6 +50,15 @@ export const TransferView: React.FC = () => {
   const [copiedCode, setCopiedCode] = useState(false);
   const [firewallAllowed, setFirewallAllowed] = useState(true);
   const [customPaths, setCustomPaths] = useState<Record<string, string>>({});
+  const [defaultDiskSpace, setDefaultDiskSpace] = useState<{
+    availableBytes: number;
+    usableBytes: number;
+    known: boolean;
+  } | null>(null);
+  const [customDiskSpace, setCustomDiskSpace] = useState<
+    Record<string, { availableBytes: number; usableBytes: number; known: boolean }>
+  >({});
+  const codeInputRef = useRef<HTMLInputElement>(null);
   const animationsEnabled = settings?.animationsEnabled !== false;
 
   const hasOutgoingActive = useMemo(
@@ -97,6 +106,9 @@ export const TransferView: React.FC = () => {
       const list = Array.isArray(picked) ? picked : [picked];
       setSelectedFiles((prev) => Array.from(new Set([...prev, ...list])));
       setSendError(null);
+      if (list.length > 0 && targetCode.length !== 4) {
+        requestAnimationFrame(() => codeInputRef.current?.focus());
+      }
     } catch {}
   };
 
@@ -123,6 +135,22 @@ export const TransferView: React.FC = () => {
       if (unsub) unsub();
     };
   }, [setActiveTab, setMode]);
+
+  useEffect(() => {
+    if (mode !== 'receive' && pendingRequests.length === 0) return;
+    let cancelled = false;
+    invoke<{ availableBytes: number; usableBytes: number; known: boolean }>(
+      'get_disk_space_info',
+      { path: settings?.downloadsFolder || null }
+    )
+      .then((info) => {
+        if (!cancelled) setDefaultDiskSpace(info);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [mode, settings?.downloadsFolder, pendingRequests.length]);
 
   const handleCopyOwnCode = () => {
     if (!localDevice?.pairingCode) return;
@@ -157,6 +185,14 @@ export const TransferView: React.FC = () => {
       });
       if (folder && typeof folder === 'string') {
         setCustomPaths((prev) => ({ ...prev, [reqId]: folder }));
+        try {
+          const info = await invoke<{
+            availableBytes: number;
+            usableBytes: number;
+            known: boolean;
+          }>('get_disk_space_info', { path: folder });
+          setCustomDiskSpace((prev) => ({ ...prev, [reqId]: info }));
+        } catch {}
       }
     } catch {}
   };
@@ -169,11 +205,15 @@ export const TransferView: React.FC = () => {
   const handleSend = async () => {
     if (
       isSendDisabled ||
-      targetCode.length !== 4 ||
       selectedFiles.length === 0 ||
       isSelfCode ||
       isSending
     ) {
+      return;
+    }
+    if (targetCode.length !== 4) {
+      setSendError('Enter 4-char receiver code above.');
+      codeInputRef.current?.focus();
       return;
     }
     setIsSending(true);
@@ -371,6 +411,7 @@ export const TransferView: React.FC = () => {
                 {/* Target Code Row */}
                 <div className="flex items-center gap-2.5">
                   <input
+                    ref={codeInputRef}
                     type="text"
                     maxLength={4}
                     disabled={isSendDisabled || isSending}
@@ -398,6 +439,18 @@ export const TransferView: React.FC = () => {
                         : 'Choose Files'}
                     </span>
                   </button>
+                  {selectedFiles.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={isSendDisabled || isSending}
+                      onClick={() => setSelectedFiles([])}
+                      title="Clear selected files"
+                      className="h-9 px-2.5 rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-red-50 hover:text-red-600 hover:border-red-300 dark:hover:bg-red-950/40 dark:hover:border-red-800 text-[11px] font-mono-tabular text-zinc-500 dark:text-zinc-400 inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      <span>Clear</span>
+                    </button>
+                  )}
                 </div>
 
                 {/* Selected File List */}
@@ -463,7 +516,6 @@ export const TransferView: React.FC = () => {
                 onClick={() => void handleSend()}
                 disabled={
                   isSendDisabled ||
-                  targetCode.length !== 4 ||
                   selectedFiles.length === 0 ||
                   isSelfCode ||
                   isSending
@@ -495,7 +547,12 @@ export const TransferView: React.FC = () => {
 
                 {pendingRequests.length > 0 ? (
                   <div className="flex-1 min-h-0 overflow-y-auto space-y-2">
-                    {pendingRequests.map((req) => (
+                    {pendingRequests.map((req) => {
+                      const spaceInfo = customDiskSpace[req.id] ?? defaultDiskSpace;
+                      const isLowSpace =
+                        Boolean(spaceInfo?.known) &&
+                        (spaceInfo?.usableBytes ?? 0) < req.fileSize;
+                      return (
                       <div
                         key={req.id}
                         className="border border-zinc-200 dark:border-zinc-700 rounded bg-zinc-50 dark:bg-zinc-950 p-3 space-y-2"
@@ -510,18 +567,37 @@ export const TransferView: React.FC = () => {
                             </div>
                             <div className="text-[11px] font-mono-tabular text-zinc-500">
                               {formatFileSize(req.fileSize)}
+                              {spaceInfo?.known
+                                ? ` · ${formatFileSize(spaceInfo.availableBytes)} free`
+                                : ''}
                             </div>
                           </div>
-                          <button
-                            type="button"
-                            disabled={isReceiveDisabled}
-                            onClick={() => void handlePickCustomSaveFolder(req.id)}
-                            title="Change save folder"
-                            className="h-7 px-2.5 rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-[10.5px] font-mono-tabular text-zinc-600 dark:text-zinc-300 shrink-0 cursor-pointer disabled:cursor-not-allowed"
-                          >
-                            Folder
-                          </button>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              disabled={isReceiveDisabled}
+                              onClick={() => void handlePickCustomSaveFolder(req.id)}
+                              title="Change save folder"
+                              className="h-7 px-2.5 rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-[10.5px] font-mono-tabular text-zinc-600 dark:text-zinc-300 cursor-pointer disabled:cursor-not-allowed"
+                            >
+                              Folder
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isReceiveDisabled}
+                              onClick={() => void respondToRequest(req.id, false)}
+                              title="Delete request"
+                              className="w-7 h-7 rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 flex items-center justify-center text-zinc-500 hover:text-red-600 hover:border-red-300 dark:hover:border-red-800 cursor-pointer disabled:cursor-not-allowed"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </div>
+                        {isLowSpace && (
+                          <div className="px-2.5 py-1.5 rounded border border-red-300/80 bg-red-50/80 dark:border-red-800/60 dark:bg-red-950/30 text-[10.5px] font-mono-tabular text-red-700 dark:text-red-300">
+                            Not enough space ({formatFileSize(spaceInfo?.availableBytes ?? 0)} free) — choose another Folder.
+                          </div>
+                        )}
                         <div className="flex items-center gap-2">
                           <button
                             type="button"
@@ -533,15 +609,16 @@ export const TransferView: React.FC = () => {
                           </button>
                           <button
                             type="button"
-                            disabled={isReceiveDisabled}
+                            disabled={isReceiveDisabled || isLowSpace}
                             onClick={() => void handleAcceptRequest(req.id)}
-                            className="flex-1 h-8 rounded bg-zinc-950 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-950 text-[11.5px] font-mono-tabular font-bold uppercase tracking-wider cursor-pointer disabled:cursor-not-allowed"
+                            className="flex-1 h-8 rounded bg-zinc-950 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-zinc-200 text-white dark:text-zinc-950 text-[11.5px] font-mono-tabular font-bold uppercase tracking-wider cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                           >
                             Accept
                           </button>
                         </div>
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 ) : (
                   <div className="flex-1 min-h-0 border border-zinc-200/80 dark:border-zinc-800 rounded bg-zinc-50/60 dark:bg-zinc-950/40 p-4 flex flex-col items-center justify-center text-center">
@@ -568,6 +645,12 @@ export const TransferView: React.FC = () => {
                   <span className="font-mono text-zinc-700 dark:text-zinc-300">
                     {settings?.downloadsFolder || 'Downloads'}
                   </span>
+                  {defaultDiskSpace?.known && (
+                    <span className="font-mono text-zinc-400 dark:text-zinc-500">
+                      {' '}
+                      ({formatFileSize(defaultDiskSpace.availableBytes)} free)
+                    </span>
+                  )}
                 </span>
                 <button
                   type="button"

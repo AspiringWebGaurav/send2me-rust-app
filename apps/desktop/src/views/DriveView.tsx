@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
 import {
   Check,
@@ -21,61 +20,32 @@ import { sanitizePairingCode } from '../lib/pairing';
 import { formatFileSize } from '../utils/formatters';
 
 export const DriveView: React.FC = () => {
-  const { isOnline, activeGuests, virtualFiles, pendingRequests } = useDriveStore();
+  const {
+    driveMode,
+    isOnline,
+    guestConnected,
+    guestCode,
+    activeGuests,
+    virtualFiles,
+    remoteFiles,
+    pendingRequests,
+    pendingActionMap,
+    setDriveMode,
+    setGuestCode,
+    setGuestConnected,
+    setPendingAction,
+    fetchDriveState,
+    initListeners,
+  } = useDriveStore();
+
   const localDevice = useDeviceStore((s) => s.localDevice);
   const connectCode = localDevice?.pairingCode?.toUpperCase() || '....';
-
-  const [mode, setMode] = useState<'host' | 'guest'>('host');
-  const [guestCode, setGuestCode] = useState('');
   const [guestConnecting, setGuestConnecting] = useState(false);
-  const [guestConnected, setGuestConnected] = useState(false);
-  const [pendingActionMap, setPendingActionMap] = useState<Record<string, 'pending' | 'active'>>({});
 
   useEffect(() => {
-    let cancelled = false;
-    let unsub: (() => void) | null = null;
-
-    listen<any>('p2p-drive-event', (event) => {
-      const payload = event.payload;
-      if (!payload) return;
-      if (payload.GuestConnected) {
-        useDriveStore.getState().addGuest({
-          node_id: payload.GuestConnected.node_id,
-          name: payload.GuestConnected.name,
-        });
-      } else if (payload.GuestDisconnected) {
-        useDriveStore.getState().removeGuest(payload.GuestDisconnected.node_id);
-        if (guestConnected) {
-          setGuestConnected(false);
-          useDriveStore.setState({ virtualFiles: [] });
-        }
-      } else if (payload.RequestReceived) {
-        useDriveStore.getState().addRequest({
-          id: payload.RequestReceived.request_id,
-          request_type: payload.RequestReceived.request_type,
-          guest_node_id: payload.RequestReceived.guest_node_id,
-          guest_name: 'Guest',
-          file_name: payload.RequestReceived.file_name,
-          file_size: payload.RequestReceived.file_size,
-          timestamp: Date.now(),
-        });
-      } else if (payload.GuestFilesUpdated) {
-        useDriveStore.setState({ virtualFiles: payload.GuestFilesUpdated.files || [] });
-      } else if (payload.GuestDownloadDecision || payload.TransferCompleted) {
-        setPendingActionMap({});
-      }
-    })
-      .then((u) => {
-        if (cancelled) u();
-        else unsub = u;
-      })
-      .catch(() => {});
-
-    return () => {
-      cancelled = true;
-      if (unsub) unsub();
-    };
-  }, [guestConnected]);
+    initListeners();
+    void fetchDriveState();
+  }, [initListeners, fetchDriveState]);
 
   const notifyError = (title: string, e: unknown) => {
     useNotificationStore.getState().addNotification({
@@ -90,6 +60,7 @@ export const DriveView: React.FC = () => {
       if (isOnline) {
         await invoke('close_drive_room');
         useDriveStore.getState().setOnline(false);
+        await fetchDriveState();
       } else {
         await invoke('start_drive_room');
         useDriveStore.getState().setOnline(true);
@@ -162,16 +133,25 @@ export const DriveView: React.FC = () => {
     }
   };
 
+  const handleLeaveGuest = async () => {
+    try {
+      await invoke('leave_drive_room');
+    } catch {
+      // Ignore cleanup errors
+    }
+    useDriveStore.setState({
+      guestConnected: false,
+      remoteFiles: [],
+      pendingActionMap: {},
+    });
+  };
+
   const handleRequestDownload = async (fileId: string) => {
-    setPendingActionMap((prev) => ({ ...prev, [fileId]: 'pending' }));
+    setPendingAction(fileId, 'pending');
     try {
       await invoke('request_download', { fileId });
     } catch (e) {
-      setPendingActionMap((prev) => {
-        const n = { ...prev };
-        delete n[fileId];
-        return n;
-      });
+      setPendingAction(fileId, null);
       notifyError('Download request failed', e);
     }
   };
@@ -206,9 +186,9 @@ export const DriveView: React.FC = () => {
         <div className="flex items-center border border-zinc-200 dark:border-zinc-800 rounded p-0.5 bg-zinc-50 dark:bg-zinc-900 text-[10.5px] font-mono-tabular">
           <button
             type="button"
-            onClick={() => setMode('host')}
+            onClick={() => setDriveMode('host')}
             className={`h-6 px-3 rounded-xs font-semibold uppercase cursor-pointer ${
-              mode === 'host'
+              driveMode === 'host'
                 ? 'bg-zinc-950 text-white dark:bg-zinc-100 dark:text-zinc-950'
                 : 'text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200'
             }`}
@@ -217,9 +197,9 @@ export const DriveView: React.FC = () => {
           </button>
           <button
             type="button"
-            onClick={() => setMode('guest')}
+            onClick={() => setDriveMode('guest')}
             className={`h-6 px-3 rounded-xs font-semibold uppercase cursor-pointer ${
-              mode === 'guest'
+              driveMode === 'guest'
                 ? 'bg-zinc-950 text-white dark:bg-zinc-100 dark:text-zinc-950'
                 : 'text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200'
             }`}
@@ -229,7 +209,7 @@ export const DriveView: React.FC = () => {
         </div>
       </div>
 
-      {mode === 'host' ? (
+      {driveMode === 'host' ? (
         <div className="flex-1 min-h-0 flex flex-col gap-2.5 overflow-hidden">
           <div className="shrink-0 border border-zinc-200 dark:border-zinc-800 rounded-md bg-white dark:bg-zinc-900/60 px-3.5 py-2.5 flex items-center justify-between">
             <div className="flex items-center gap-3">
@@ -412,10 +392,7 @@ export const DriveView: React.FC = () => {
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      setGuestConnected(false);
-                      useDriveStore.setState({ virtualFiles: [] });
-                    }}
+                    onClick={() => void handleLeaveGuest()}
                     className="h-7 px-2.5 rounded border border-zinc-200 dark:border-zinc-700 text-[11px] font-mono-tabular text-zinc-600 cursor-pointer inline-flex items-center gap-1"
                   >
                     <X className="w-3 h-3" />
@@ -425,12 +402,12 @@ export const DriveView: React.FC = () => {
               </div>
 
               <div className="flex-1 min-h-0 overflow-y-auto border border-zinc-200 dark:border-zinc-800 rounded-md bg-white dark:bg-zinc-900/50 divide-y divide-zinc-100 dark:divide-zinc-800/80">
-                {virtualFiles.length === 0 ? (
+                {remoteFiles.length === 0 ? (
                   <div className="p-8 text-center text-[12px] text-zinc-400">
                     Host has not added files yet.
                   </div>
                 ) : (
-                  virtualFiles.map((file) => (
+                  remoteFiles.map((file) => (
                     <div
                       key={file.id}
                       className="px-3.5 py-2.5 flex items-center justify-between gap-2 text-[12px]"

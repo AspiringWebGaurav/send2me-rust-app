@@ -14,6 +14,8 @@ pub struct DiscoveryBeacon {
     pub hostname: String,
     pub os: String,
     pub device_type: String,
+    #[serde(default)]
+    pub hardware_id: Option<String>,
 }
 
 pub type PeerRegistry = Arc<RwLock<HashMap<String, (DiscoveryBeacon, Instant)>>>;
@@ -51,6 +53,14 @@ impl Discovery {
         registry: PeerRegistry,
         shutdown: Arc<Notify>,
     ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+        Self::start_listening_with_events(registry, shutdown, None).await
+    }
+
+    pub async fn start_listening_with_events(
+        registry: PeerRegistry,
+        shutdown: Arc<Notify>,
+        on_change: Option<tokio::sync::mpsc::UnboundedSender<Vec<DiscoveryBeacon>>>,
+    ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
         let socket = socket2::Socket::new(
             socket2::Domain::IPV4,
             socket2::Type::DGRAM,
@@ -85,8 +95,27 @@ impl Discovery {
                                     {
                                         let now = Instant::now();
                                         let mut reg = registry.write().await;
+                                        let before_len = reg.len();
                                         reg.retain(|_, (_, ts)| ts.elapsed() < PEER_TTL);
+                                        let pruned = reg.len() != before_len;
+                                        let changed = match reg.get(&beacon.pairing_code) {
+                                            Some((prev, _)) => {
+                                                prev.node_id != beacon.node_id
+                                                    || prev.hostname != beacon.hostname
+                                                    || prev.hardware_id != beacon.hardware_id
+                                            }
+                                            None => true,
+                                        };
                                         reg.insert(beacon.pairing_code.clone(), (beacon, now));
+                                        if changed || pruned {
+                                            if let Some(tx) = &on_change {
+                                                let snapshot: Vec<DiscoveryBeacon> = reg
+                                                    .values()
+                                                    .map(|(b, _)| b.clone())
+                                                    .collect();
+                                                let _ = tx.send(snapshot);
+                                            }
+                                        }
                                     }
                                 }
                             }

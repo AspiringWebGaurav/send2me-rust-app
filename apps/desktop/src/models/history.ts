@@ -11,4 +11,5 @@ export interface HistoryRecord {
   status: HistoryStatus;
   timestamp: string;
   durationSeconds: number;
+  filePath?: string | null;
 }

@@ -41,6 +41,8 @@ pub struct Transfer {
     pub direction: String, // "incoming" or "outgoing"
     pub target_device: TargetDevice,
     pub parts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_reason: Option<String>,
     
     #[serde(skip, default = "std::time::Instant::now")]
     pub last_update_time: std::time::Instant,

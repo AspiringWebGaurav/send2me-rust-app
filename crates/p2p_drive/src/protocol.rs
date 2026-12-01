@@ -61,9 +61,11 @@ pub struct FileTransferHeader {
 pub enum DriveEvent {
     GuestConnected { node_id: String, name: String },
     GuestDisconnected { node_id: String },
+    HostDisconnected,
     RequestReceived { request_id: String, request_type: String, guest_node_id: String, file_name: String, file_size: u64, target_file_id: Option<String> },
     ChatMessageReceived { id: String, sender_name: String, content: String, is_host: bool },
     GuestFilesUpdated { files: Vec<DriveFileMeta> },
     GuestDownloadDecision { request_id: String, approved: bool },
     TransferCompleted { file_name: String, is_upload: bool },
+    TransferFailed { file_name: String, error: String },
 }

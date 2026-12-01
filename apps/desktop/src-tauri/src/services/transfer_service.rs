@@ -55,14 +55,24 @@ pub async fn start_transfer(
     // Look up beacon hostname/OS ONCE synchronously so we can (a) return proper
     // target_device.name to the frontend right away, and (b) persist the trusted
     // device with real metadata instead of "Remote Device".
-    let (peer_name, peer_os, peer_device_type) = {
+    let (peer_name, peer_os, peer_device_type, peer_hardware_id) = {
         let reg = peer_registry.read().await;
         let beacon = reg.values().find(|(b, _)| b.node_id == node_id_str).map(|(b, _)| b.clone());
         drop(reg);
         if let Some(b) = beacon {
-            (b.hostname.clone(), b.os.clone(), b.device_type.clone())
+            (
+                b.hostname.clone(),
+                b.os.clone(),
+                b.device_type.clone(),
+                b.hardware_id.clone(),
+            )
         } else {
-            (format!("Device {}", target_code.to_uppercase()), "unknown".into(), "desktop".into())
+            (
+                format!("Device {}", target_code.to_uppercase()),
+                "unknown".into(),
+                "desktop".into(),
+                None,
+            )
         }
     };
 
@@ -87,6 +97,7 @@ pub async fn start_transfer(
                 last_seen: Some(chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()),
                 is_trusted: true,
                 pairing_code: Some(target_code.to_uppercase()),
+                hardware_id: peer_hardware_id,
             });
         }
 
@@ -123,6 +134,7 @@ pub async fn start_transfer(
                     os: peer_os_spawn.clone(),
                 },
                 parts: calculated_parts,
+                cancel_reason: None,
                 last_update_time: std::time::Instant::now(),
                 last_bytes: 0,
             };
@@ -138,9 +150,14 @@ pub async fn start_transfer(
             let history_manager_clone = history_manager.clone();
             let target_node_id_clone = node_id_str.clone();
             let file_name_history = file_name.clone();
+            let file_path_history = file_path.clone();
             let file_name_clone = file_name.clone();
             let peer_name_history = peer_name_spawn.clone();
             let transfer_start = std::time::Instant::now();
+            let pause_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let pause_flag_for_progress = pause_flag.clone();
+            let pause_flag_clone = pause_flag.clone();
+            let pause_flag_clone2 = pause_flag.clone();
 
             // Progress-consumer task: drains events, coalesces byte updates,
             // emits a `transfer-progress` event no more than every ~200ms.
@@ -200,11 +217,17 @@ pub async fn start_transfer(
                         transfer.last_bytes = total_transferred;
                         last_emit = now;
 
-                        // Preserve any externally-set terminal status (cancel).
+                        // Preserve any externally-set terminal or paused status.
                         if transfer.status != TransferStatus::Cancelled
                             && transfer.status != TransferStatus::Failed
                         {
-                            transfer.status = TransferStatus::Sending;
+                            if pause_flag_for_progress.load(std::sync::atomic::Ordering::Relaxed) {
+                                transfer.status = TransferStatus::Paused;
+                                transfer.speed = 0;
+                                transfer.estimated_time_remaining = 0;
+                            } else {
+                                transfer.status = TransferStatus::Sending;
+                            }
                         }
 
                         let mut reg = registry_clone.write().await;
@@ -248,6 +271,7 @@ pub async fn start_transfer(
                         status: if all_bytes { "completed".into() } else { "failed".into() },
                         timestamp: chrono::Local::now().to_rfc3339(),
                         duration_seconds: transfer_start.elapsed().as_secs(),
+                        file_path: Some(file_path_history),
                     });
                 }
 
@@ -278,16 +302,37 @@ pub async fn start_transfer(
             let error_registry = transfer_manager.registry().clone();
             let error_transfer_id = transfer_id_engine.clone();
             let connection_clone_for_handle = connection_clone.clone();
-            let pause_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let pause_flag_clone = pause_flag.clone();
-            let pause_flag_clone2 = pause_flag.clone();
             let progress_consumer_arc = std::sync::Arc::new(tokio::sync::Mutex::new(Some(progress_consumer)));
             let progress_consumer_for_engine = progress_consumer_arc.clone();
 
             let join_handle = tokio::spawn(async move {
                 let _map_guard = TransferMapGuard { id: error_transfer_id.clone() };
+                let Ok(_file_permit) = OUTGOING_FILE_SEMAPHORE.clone().acquire_owned().await else {
+                    return;
+                };
 
-                let engine_result = transfer::stream::TransferStream::send_file_parallel(
+                let cancel_conn = connection_clone.clone();
+                let cancel_watch_id = transfer_id_engine.clone();
+                let remote_cancel_fut = async move {
+                    loop {
+                        match cancel_conn.accept_uni().await {
+                            Ok(mut recv_stream) => {
+                                if let Ok(msg) = transfer::stream::TransferStream::read_stream_message(&mut recv_stream).await {
+                                    if let transfer::stream::StreamMessage::CancelTransfer { transfer_id } = msg {
+                                        if transfer_id == cancel_watch_id {
+                                            return true;
+                                        }
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                    }
+                };
+
+                let engine_fut = transfer::stream::TransferStream::send_file_parallel(
                     &connection_clone,
                     transfer_id_engine.clone(),
                     file_path,
@@ -296,23 +341,54 @@ pub async fn start_transfer(
                     engine_settings,
                     pause_flag_clone,
                     None, // No sync metadata for manual transfers
-                )
-                .await;
+                );
 
-                if let Err(e) = engine_result {
-                    tracing::error!("Transfer failed: {}", e);
+                let cancelled_by_receiver = tokio::select! {
+                    _ = remote_cancel_fut => true,
+                    engine_result = engine_fut => {
+                        if let Err(e) = engine_result {
+                            tracing::error!("Transfer failed: {}", e);
 
-                    // Update registry to failed or cancelled.
+                            // Update registry to failed or cancelled.
+                            let mut reg = error_registry.write().await;
+                            if let Some(mut t) = reg.get(&error_transfer_id).cloned() {
+                                if e.to_string().contains("REJECTED_BY_USER") {
+                                    t.status = TransferStatus::Cancelled;
+                                    t.cancel_reason = Some("Transfer canceled by receiver".to_string());
+                                } else {
+                                    t.status = TransferStatus::Failed;
+                                }
+                                if e.to_string().contains("INSUFFICIENT_SPACE") {
+                                    t.estimated_time_remaining = 0;
+                                    t.speed = 0;
+                                    let _ = error_app_handle.emit(
+                                        "insufficient-disk-space",
+                                        serde_json::json!({
+                                            "transferId": t.id,
+                                            "fileName": t.file_name,
+                                            "requiredBytes": t.file_size,
+                                            "availableBytes": 0,
+                                            "destinationPath": t.target_device.name,
+                                            "role": "sender",
+                                        }),
+                                    );
+                                }
+                                reg.insert(error_transfer_id.clone(), t.clone());
+                                drop(reg);
+                                let _ = error_app_handle.emit("transfer-progress", t);
+                            }
+                        }
+                        false
+                    }
+                };
+
+                if cancelled_by_receiver {
                     let mut reg = error_registry.write().await;
                     if let Some(mut t) = reg.get(&error_transfer_id).cloned() {
-                        if e.to_string().contains("REJECTED_BY_USER") {
-                            t.status = TransferStatus::Cancelled;
-                        } else {
-                            t.status = TransferStatus::Failed;
-                        }
-                        if e.to_string().contains("INSUFFICIENT_SPACE") {
-                            t.estimated_time_remaining = 999999;
-                        }
+                        t.status = TransferStatus::Cancelled;
+                        t.cancel_reason = Some("Transfer canceled by receiver".to_string());
+                        t.speed = 0;
+                        t.estimated_time_remaining = 0;
                         reg.insert(error_transfer_id.clone(), t.clone());
                         drop(reg);
                         let _ = error_app_handle.emit("transfer-progress", t);
@@ -372,14 +448,51 @@ impl Drop for TransferMapGuard {
     }
 }
 
+type IncomingCancelMap = std::collections::HashMap<String, (tokio::sync::watch::Sender<bool>, Connection)>;
+
 static CANCEL_HANDLES: LazyLock<tokio::sync::Mutex<CancelHandleMap>> = LazyLock::new(|| tokio::sync::Mutex::new(std::collections::HashMap::new()));
 static PAUSE_FLAGS: LazyLock<tokio::sync::Mutex<PauseFlagMap>> = LazyLock::new(|| tokio::sync::Mutex::new(std::collections::HashMap::new()));
+static INCOMING_CANCELS: LazyLock<tokio::sync::Mutex<IncomingCancelMap>> = LazyLock::new(|| tokio::sync::Mutex::new(std::collections::HashMap::new()));
+/// Caps simultaneous outgoing file transfers to avoid QUIC stream/disk thrashing on multi-file batches.
+static OUTGOING_FILE_SEMAPHORE: LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(2)));
+
+pub async fn register_incoming_cancel(
+    id: String,
+    tx: tokio::sync::watch::Sender<bool>,
+    connection: Connection,
+) {
+    INCOMING_CANCELS.lock().await.insert(id, (tx, connection));
+}
+
+pub async fn unregister_incoming_cancel(id: &str) {
+    INCOMING_CANCELS.lock().await.remove(id);
+}
+
+async fn send_priority_control_message(connection: Connection, msg: transfer::stream::StreamMessage) {
+    if let Ok(mut send_stream) = connection.open_uni().await {
+        let _ = send_stream.set_priority(100);
+        if let Ok(json) = serde_json::to_string(&msg) {
+            let bytes = json.as_bytes();
+            use tokio::io::AsyncWriteExt;
+            let _ = send_stream.write_u32(bytes.len() as u32).await;
+            let _ = send_stream.write_all(bytes).await;
+            let _ = send_stream.flush().await;
+            let _ = send_stream.finish();
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(350),
+                send_stream.stopped(),
+            )
+            .await;
+        }
+    }
+}
 
 #[tauri::command]
 pub async fn cancel_transfer(id: String, state: State<'_, AppState>, app: tauri::AppHandle) -> Result<(), String> {
     // Snapshot the connection first; we always want to send Cancel on the
-    // wire *before* aborting the local task, so the receiver's state
-    // machine gets a chance to run its own CleanupGuard.
+    // wire *before* aborting the local task, so the peer's state machine
+    // gets notified immediately over the P2P pipeline.
     let (handle_opt, conn_opt) = {
         let mut handles = CANCEL_HANDLES.lock().await;
         match handles.remove(&id) {
@@ -388,30 +501,31 @@ pub async fn cancel_transfer(id: String, state: State<'_, AppState>, app: tauri:
         }
     };
 
-    if let Some(connection) = conn_opt.clone() {
-        // Best-effort send with a short timeout so a dead connection can't
-        // hang the cancel path.
+    let incoming_opt = if handle_opt.is_none() {
+        INCOMING_CANCELS.lock().await.remove(&id)
+    } else {
+        None
+    };
+
+    if let Some((cancel_tx, _)) = &incoming_opt {
+        let _ = cancel_tx.send(true);
+    }
+
+    let wire_conn = conn_opt.or_else(|| incoming_opt.map(|(_, c)| c));
+
+    if let Some(connection) = wire_conn {
         let send_id = id.clone();
         let send_task = tokio::spawn(async move {
-            if let Ok(mut send_stream) = connection.open_uni().await {
-                let msg = transfer::stream::StreamMessage::CancelTransfer { transfer_id: send_id };
-                if let Ok(json) = serde_json::to_string(&msg) {
-                    let bytes = json.as_bytes();
-                    use tokio::io::AsyncWriteExt;
-                    let _ = send_stream.write_u32(bytes.len() as u32).await;
-                    let _ = send_stream.write_all(bytes).await;
-                    let _ = send_stream.flush().await;
-                    let _ = send_stream.finish();
-                }
-            }
+            send_priority_control_message(
+                connection,
+                transfer::stream::StreamMessage::CancelTransfer { transfer_id: send_id },
+            )
+            .await;
         });
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), send_task).await;
     }
 
-    // Now abort the local sending task. Any half-sent chunks will hit a
-    // write error and the engine will propagate through the failure path,
-    // which triggers the receiver's CleanupGuard through its own
-    // connection.closed() watcher.
+    // Now abort the local sending task if outgoing.
     if let Some(handle) = handle_opt {
         handle.abort();
     }
@@ -427,6 +541,9 @@ pub async fn cancel_transfer(id: String, state: State<'_, AppState>, app: tauri:
     let mut reg = registry.write().await;
     if let Some(mut t) = reg.get(&id).cloned() {
         t.status = TransferStatus::Cancelled;
+        t.cancel_reason = Some("Canceled by you".to_string());
+        t.speed = 0;
+        t.estimated_time_remaining = 0;
         reg.insert(id.clone(), t.clone());
         drop(reg);
         let _ = app.emit("transfer-progress", t);
@@ -437,43 +554,107 @@ pub async fn cancel_transfer(id: String, state: State<'_, AppState>, app: tauri:
 
 #[tauri::command]
 pub async fn pause_transfer(id: String, state: State<'_, AppState>, app: tauri::AppHandle) -> Result<(), String> {
-    let pauses = PAUSE_FLAGS.lock().await;
-    if let Some((flag, connection)) = pauses.get(&id) {
-        let is_paused = flag.load(std::sync::atomic::Ordering::Relaxed);
-        flag.store(!is_paused, std::sync::atomic::Ordering::Relaxed);
+    let target = {
+        let pauses = PAUSE_FLAGS.lock().await;
+        pauses.get(&id).cloned()
+    };
+    if let Some((flag, connection)) = target {
+        let was_paused = flag.load(std::sync::atomic::Ordering::SeqCst);
+        let now_paused = !was_paused;
+        flag.store(now_paused, std::sync::atomic::Ordering::SeqCst);
 
-        let new_status = if !is_paused {
+        let new_status = if now_paused {
             TransferStatus::Paused
         } else {
             TransferStatus::Sending
         };
 
-        // 1. Send Pause/Resume command to Receiver
-        if let Ok(mut send_stream) = connection.open_uni().await {
-            let msg = if !is_paused {
-                transfer::stream::StreamMessage::PauseTransfer { transfer_id: id.clone() }
-            } else {
-                transfer::stream::StreamMessage::ResumeTransfer { transfer_id: id.clone() }
-            };
-            if let Ok(json) = serde_json::to_string(&msg) {
-                let bytes = json.as_bytes();
-                use tokio::io::AsyncWriteExt;
-                let _ = send_stream.write_u32(bytes.len() as u32).await;
-                let _ = send_stream.write_all(bytes).await;
-                let _ = send_stream.finish();
-            }
-        }
-
-        // 2. Mark as paused locally.
+        // 1. Update local registry and UI immediately
         let registry = state.transfer_manager.registry();
         let mut reg = registry.write().await;
         if let Some(mut t) = reg.get(&id).cloned() {
             t.status = new_status;
+            if now_paused {
+                t.speed = 0;
+                t.estimated_time_remaining = 0;
+            }
             reg.insert(id.clone(), t.clone());
             drop(reg);
             let _ = app.emit("transfer-progress", t);
+        } else {
+            drop(reg);
+        }
+
+        // 2. Send high-priority Pause/Resume command directly over P2P QUIC pipeline
+        let send_id = id.clone();
+        let send_task = tokio::spawn(async move {
+            let msg = if now_paused {
+                transfer::stream::StreamMessage::PauseTransfer { transfer_id: send_id }
+            } else {
+                transfer::stream::StreamMessage::ResumeTransfer { transfer_id: send_id }
+            };
+            send_priority_control_message(connection, msg).await;
+        });
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), send_task).await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn dismiss_transfer(
+    id: String,
+    move_to_history: Option<bool>,
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    let removed = {
+        let registry = state.transfer_manager.registry();
+        let mut reg = registry.write().await;
+        reg.remove(&id)
+    };
+
+    if move_to_history.unwrap_or(false) {
+        if let Some(t) = removed {
+            let status_str = match t.status {
+                TransferStatus::Completed => "completed",
+                TransferStatus::Cancelled => "cancelled",
+                _ => "failed",
+            };
+            let mut hm = state.history_manager.write().await;
+            let already_logged = hm.records.iter().any(|r| r.transfer_id == t.id);
+            if !already_logged {
+                hm.add_record(transfer::history::HistoryRecord {
+                    id: format!("hist-{}", uuid::Uuid::new_v4()),
+                    transfer_id: t.id,
+                    file_name: t.file_name,
+                    file_size: t.file_size,
+                    direction: t.direction,
+                    target_device_id: t.target_device.id,
+                    target_device_name: t.target_device.name,
+                    status: status_str.to_string(),
+                    timestamp: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                    duration_seconds: 0,
+                    file_path: None,
+                });
+                drop(hm);
+                let _ = app.emit("history-updated", ());
+            }
         }
     }
+
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn clear_finished_transfers(state: State<'_, AppState>) -> Result<(), String> {
+    let registry = state.transfer_manager.registry();
+    let mut reg = registry.write().await;
+    reg.retain(|_, t| {
+        !matches!(
+            t.status,
+            TransferStatus::Completed | TransferStatus::Failed | TransferStatus::Cancelled
+        )
+    });
     Ok(())
 }
 

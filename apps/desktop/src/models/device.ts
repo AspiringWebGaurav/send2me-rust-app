@@ -10,6 +10,7 @@ export interface Device {
   lastSeen?: string;
   isTrusted: boolean;
   pairingCode?: string;
+  hardwareId?: string;
 }
 
 /** Live LAN beacon shape returned by the `get_peers` command. */
@@ -19,4 +20,5 @@ export interface PeerBeacon {
   os: string;
   device_type: string;
   pairing_code: string;
+  hardware_id?: string;
 }

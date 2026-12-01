@@ -30,20 +30,33 @@ pub fn ensure_sync_folder_exists(dl_dir: &std::path::Path) -> bool {
     false
 }
 
-pub fn spawn(app: AppHandle, sync_manager: Arc<tokio::sync::RwLock<sync::manager::SyncManager>>, network_manager: Arc<network::network_manager::NetworkManager>) {
+pub fn spawn(
+    app: AppHandle,
+    sync_manager: Arc<tokio::sync::RwLock<sync::manager::SyncManager>>,
+    network_manager: Arc<network::network_manager::NetworkManager>,
+    cached_settings: Arc<tokio::sync::RwLock<crate::services::settings_service::AppSettings>>,
+) {
     tauri::async_runtime::spawn(async move {
+        let sync_notify = crate::services::settings_service::get_sync_runtime_notify();
         // Wait 5 seconds on startup before starting the polling loop
         sleep(Duration::from_secs(5)).await;
         
         loop {
-            let mut status_map: HashMap<String, bool> = HashMap::new();
-            
-            // Acquire read lock on the bonded devices
+            let sync_enabled = cached_settings.read().await.enable_folder_sync;
             let bonded_devices = {
                 let sm = sync_manager.read().await;
                 sm.bonded_devices.clone()
             };
-            
+
+            if !sync_enabled || bonded_devices.is_empty() {
+                tokio::select! {
+                    _ = sync_notify.notified() => {}
+                    _ = sleep(Duration::from_secs(60)) => {}
+                }
+                continue;
+            }
+
+            let mut status_map: HashMap<String, bool> = HashMap::new();
             let mut folder_status_map: HashMap<String, String> = HashMap::new();
             
             for device in bonded_devices {
@@ -61,24 +74,24 @@ pub fn spawn(app: AppHandle, sync_manager: Arc<tokio::sync::RwLock<sync::manager
 
                 // Magicsock is extremely fast at determining connection state,
                 // but we apply a strict 2-second timeout so offline devices don't hang the loop.
-                let connect_future = network_manager.connect(&device.node_id);
-                    match tokio::time::timeout(Duration::from_secs(2), connect_future).await {
-                        Ok(Ok(_connection)) => {
-                            // Connection successful
-                            status_map.insert(device.node_id.clone(), true);
-                        }
-                        _ => {
-                            // Timeout or connection error
-                            status_map.insert(device.node_id.clone(), false);
-                        }
+                let connect_future = network_manager.connect_sync(&device.node_id);
+                match tokio::time::timeout(Duration::from_secs(2), connect_future).await {
+                    Ok(Ok(_connection)) => {
+                        status_map.insert(device.node_id.clone(), true);
                     }
+                    _ => {
+                        status_map.insert(device.node_id.clone(), false);
+                    }
+                }
             }
             
-            // Emit the status map to the frontend
             let _ = app.emit("bonded-devices-status", status_map);
             let _ = app.emit("folder-health-status", folder_status_map);
             
-            sleep(Duration::from_secs(10)).await;
+            tokio::select! {
+                _ = sync_notify.notified() => {}
+                _ = sleep(Duration::from_secs(25)) => {}
+            }
         }
     });
 }

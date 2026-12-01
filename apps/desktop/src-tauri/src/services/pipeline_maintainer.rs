@@ -8,32 +8,39 @@ use tokio::io::AsyncWriteExt;
 pub fn spawn(
     sync_manager: Arc<tokio::sync::RwLock<sync::manager::SyncManager>>,
     network_manager: Arc<network::network_manager::NetworkManager>,
+    cached_settings: Arc<tokio::sync::RwLock<crate::services::settings_service::AppSettings>>,
 ) {
     tauri::async_runtime::spawn(async move {
-        let mut interval = time::interval(Duration::from_secs(30));
+        let sync_notify = crate::services::settings_service::get_sync_runtime_notify();
         
         loop {
-            interval.tick().await;
-
-            // 1. Get the list of currently bonded devices
+            let sync_enabled = cached_settings.read().await.enable_folder_sync;
             let bonded_devices = {
                 let manager = sync_manager.read().await;
                 manager.bonded_devices.clone()
             };
 
-            if bonded_devices.is_empty() {
+            if !sync_enabled || bonded_devices.is_empty() {
+                tokio::select! {
+                    _ = sync_notify.notified() => {}
+                    _ = time::sleep(Duration::from_secs(60)) => {}
+                }
                 continue;
             }
 
-            // 2. Try connecting and sending a heartbeat to each bonded device
+            // 2. Try connecting and sending a heartbeat to each bonded device over send2me-sync/1
             for device in bonded_devices {
                 let network_manager = network_manager.clone();
                 
                 tauri::async_runtime::spawn(async move {
                     tracing::debug!("Pipeline maintainer checking bonded device: {}", device.node_id);
-                    match network_manager.connect(&device.node_id).await {
-                        Ok(conn) => {
-                            // Try to open a stream and send a heartbeat
+                    match tokio::time::timeout(
+                        Duration::from_secs(4),
+                        network_manager.connect_sync(&device.node_id),
+                    )
+                    .await
+                    {
+                        Ok(Ok(conn)) => {
                             match conn.open_bi().await {
                                 Ok((mut send_stream, mut _recv_stream)) => {
                                     let ping_msg = StreamMessage::Ping;
@@ -45,6 +52,7 @@ pub fn spawn(
                                             tracing::debug!("Heartbeat ping sent successfully to {}", device.node_id);
                                         }
                                         let _ = send_stream.flush().await;
+                                        let _ = send_stream.finish();
                                     }
                                 }
                                 Err(e) => {
@@ -52,11 +60,16 @@ pub fn spawn(
                                 }
                             }
                         }
-                        Err(e) => {
-                            tracing::debug!("Failed to connect to bonded device {}: {}", device.node_id, e);
+                        _ => {
+                            tracing::debug!("Bonded device {} unreachable during heartbeat", device.node_id);
                         }
                     }
                 });
+            }
+
+            tokio::select! {
+                _ = sync_notify.notified() => {}
+                _ = time::sleep(Duration::from_secs(30)) => {}
             }
         }
     });

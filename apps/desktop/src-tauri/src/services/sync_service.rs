@@ -400,3 +400,10 @@ pub async fn test_sync_bridge(
     }
 }
 
+#[tauri::command]
+pub async fn open_sync_folder(path: String) -> Result<(), String> {
+    let target = std::path::PathBuf::from(path.trim());
+    crate::services::network_health_monitor::ensure_sync_folder_exists(&target);
+    super::settings_service::reveal_path_in_os(&target, false)
+}
+

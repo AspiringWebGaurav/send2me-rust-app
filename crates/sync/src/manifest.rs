@@ -29,6 +29,7 @@ pub struct FileRecord {
     pub revision: u64,
     pub size: u64,
     pub is_deleted: bool,
+    pub modified_ns: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -76,9 +77,11 @@ impl ManifestDb {
     pub fn new<P: AsRef<Path>>(db_path: P) -> Result<Self> {
         let conn = Connection::open(db_path)?;
         
-        // Enable WAL mode for high concurrency
+        // Enable WAL mode + SSD-friendly settings (batched checkpoints, in-memory temp store)
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        conn.pragma_update(None, "wal_autocheckpoint", 1000_i32)?;
         conn.pragma_update(None, "busy_timeout", 5000_i32)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         
@@ -123,6 +126,7 @@ impl ManifestDb {
                 revision INTEGER NOT NULL DEFAULT 0,
                 size INTEGER NOT NULL DEFAULT 0,
                 is_deleted BOOLEAN NOT NULL DEFAULT 0,
+                modified_ns INTEGER NOT NULL DEFAULT 0,
                 FOREIGN KEY(folder_id) REFERENCES folders(id) ON DELETE CASCADE
             );
 
@@ -154,6 +158,12 @@ impl ManifestDb {
             CREATE INDEX IF NOT EXISTS idx_sync_transactions_timestamp ON sync_transactions (timestamp DESC);
             "
         )?;
+
+        // Migrate legacy manifest databases without losing state
+        let _ = conn.execute(
+            "ALTER TABLE files ADD COLUMN modified_ns INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
 
         Ok(())
     }
@@ -200,7 +210,7 @@ impl ManifestDb {
     pub fn get_file_by_id(&self, file_id: &str) -> Result<Option<FileRecord>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(
-            "SELECT id, folder_id, relative_path, blake3_hash, revision, size, is_deleted 
+            "SELECT id, folder_id, relative_path, blake3_hash, revision, size, is_deleted, modified_ns 
              FROM files WHERE id = ?1"
         )?;
         let result = stmt.query_row([file_id], |row| {
@@ -212,6 +222,7 @@ impl ManifestDb {
                 revision: row.get(4)?,
                 size: row.get(5)?,
                 is_deleted: row.get(6)?,
+                modified_ns: row.get(7)?,
             })
         }).optional()?;
         Ok(result)
@@ -220,7 +231,7 @@ impl ManifestDb {
     pub fn get_file_by_path(&self, folder_id: i64, relative_path: &str) -> Result<Option<FileRecord>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(
-            "SELECT id, folder_id, relative_path, blake3_hash, revision, size, is_deleted 
+            "SELECT id, folder_id, relative_path, blake3_hash, revision, size, is_deleted, modified_ns 
              FROM files WHERE folder_id = ?1 AND relative_path = ?2"
         )?;
         let result = stmt.query_row((folder_id, relative_path), |row| {
@@ -232,6 +243,7 @@ impl ManifestDb {
                 revision: row.get(4)?,
                 size: row.get(5)?,
                 is_deleted: row.get(6)?,
+                modified_ns: row.get(7)?,
             })
         }).optional()?;
         Ok(result)
@@ -240,7 +252,7 @@ impl ManifestDb {
     pub fn get_all_active_files(&self, folder_id: i64) -> Result<Vec<FileRecord>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(
-            "SELECT id, folder_id, relative_path, blake3_hash, revision, size, is_deleted 
+            "SELECT id, folder_id, relative_path, blake3_hash, revision, size, is_deleted, modified_ns 
              FROM files WHERE folder_id = ?1 AND is_deleted = 0"
         )?;
         
@@ -253,6 +265,7 @@ impl ManifestDb {
                 revision: row.get(4)?,
                 size: row.get(5)?,
                 is_deleted: row.get(6)?,
+                modified_ns: row.get(7)?,
             })
         })?;
 
@@ -266,8 +279,8 @@ impl ManifestDb {
     pub fn upsert_file(&self, record: &FileRecord) -> Result<()> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
-            "INSERT OR REPLACE INTO files (id, folder_id, relative_path, blake3_hash, revision, size, is_deleted) 
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT OR REPLACE INTO files (id, folder_id, relative_path, blake3_hash, revision, size, is_deleted, modified_ns) 
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             (
                 &record.id,
                 record.folder_id,
@@ -276,6 +289,7 @@ impl ManifestDb {
                 record.revision,
                 record.size,
                 record.is_deleted,
+                record.modified_ns,
             ),
         )?;
         Ok(())
@@ -335,7 +349,7 @@ impl ManifestDb {
         // pick up the same item. SQLite is serialized via our single Mutex so this
         // is effectively a transaction without needing explicit BEGIN.
         let mut stmt = conn.prepare(
-            "UPDATE queue SET status = 'Transferring'
+            "UPDATE queue SET status = 'Transferring', next_retry_at = ?1
              WHERE op_id IN (
                  SELECT op_id FROM queue
                  WHERE status = 'Pending' AND next_retry_at <= ?1
@@ -533,5 +547,32 @@ impl ManifestDb {
             self.queue_notify.notify_one();
         }
         Ok(count)
+    }
+
+    /// Resets any `Transferring` intents left behind by an unclean process exit back to `Pending`.
+    pub fn reset_inflight_to_pending_on_boot(&self) -> Result<usize> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Utc::now().timestamp();
+        let count = conn.execute(
+            "UPDATE queue SET status = 'Pending', next_retry_at = ?1 WHERE status = 'Transferring'",
+            [now],
+        )?;
+        if count > 0 {
+            self.queue_notify.notify_one();
+        }
+        Ok(count)
+    }
+
+    /// Clears sync manifests/queue/history for a folder (e.g. resetting to a fresh sync state).
+    pub fn reset_folder_state(&self, folder_path: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute("DELETE FROM folders WHERE path = ?1", [folder_path])?;
+        Ok(())
+    }
+
+    pub fn clear_transactions(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute("DELETE FROM sync_transactions", [])?;
+        Ok(())
     }
 }

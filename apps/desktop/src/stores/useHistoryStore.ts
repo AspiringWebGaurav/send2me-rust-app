@@ -7,6 +7,7 @@ interface HistoryState {
   records: HistoryRecord[];
   fetchHistory: () => Promise<void>;
   clearHistory: () => Promise<void>;
+  deleteHistoryRecord: (id: string) => Promise<void>;
 }
 
 // Kept as a no-op export so callers in App.tsx don't have to conditionally invoke it.
@@ -34,6 +35,20 @@ export const useHistoryStore = create<HistoryState>((set) => ({
       useNotificationStore.getState().addNotification({
         type: 'error',
         title: 'Clear history failed',
+        message: e instanceof Error ? e.message : String(e),
+      });
+    }
+  },
+  deleteHistoryRecord: async (id: string) => {
+    set((state) => ({
+      records: state.records.filter((r) => r.id !== id),
+    }));
+    try {
+      await invoke('delete_history_record', { id });
+    } catch (e) {
+      useNotificationStore.getState().addNotification({
+        type: 'error',
+        title: 'Delete entry failed',
         message: e instanceof Error ? e.message : String(e),
       });
     }

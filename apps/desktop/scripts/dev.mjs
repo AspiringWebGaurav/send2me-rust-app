@@ -270,7 +270,7 @@ async function startDevProcess() {
     windowsHide: false,
     env: {
       ...process.env,
-      RUST_BACKTRACE: '1',
+      RUST_BACKTRACE: '0',
       NODE_NO_WARNINGS: '1',
     },
   });

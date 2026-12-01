@@ -308,6 +308,12 @@ export function killRepoDevSupportProcesses(opts = {}) {
 
       const inRepo = normCmd.includes(normalizedRoot);
       const isSend2MeWatchdog = includeWatchdogs && normCmd.includes('dev-watchdog.mjs') && inRepo;
+      const isSend2MeCargoWorker =
+        (proc.name === 'cargo.exe' || proc.name === 'rustc.exe') &&
+        (inRepo ||
+          normCmd.includes('send2me') ||
+          normCmd.includes('p2p_drive') ||
+          normCmd.includes('target\\debug'));
       const isSend2MeDevWorker =
         inRepo &&
         (normCmd.includes('@tauri-apps\\cli\\tauri.js') ||
@@ -317,7 +323,7 @@ export function killRepoDevSupportProcesses(opts = {}) {
           normCmd.includes('apps\\desktop\\scripts\\dev.mjs') ||
           normCmd.includes('scripts\\dev.mjs'));
 
-      if (isSend2MeWatchdog || isSend2MeDevWorker) {
+      if (isSend2MeWatchdog || isSend2MeCargoWorker || isSend2MeDevWorker) {
         try {
           execSync(`taskkill /F /T /PID ${proc.pid} 2>nul || exit 0`, {
             windowsHide: true,
@@ -382,20 +388,35 @@ export function cleanStaleUpdateFlags(opts = {}) {
       process.env.APPDATA ||
       (process.env.USERPROFILE ? path.join(process.env.USERPROFILE, 'AppData', 'Roaming') : '');
 
+    const suffix = process.env.SEND2ME_APP_DIR_SUFFIX || '';
     const candidates = [
       tempDir ? path.join(tempDir, 'com.send2me.app', 'update_restart.flag') : '',
       tempDir ? path.join(tempDir, 'com.send2me.app', 'dev_staged.flag') : '',
-      localAppData ? path.join(localAppData, 'Send2Me', 'update_restart.flag') : '',
+      localAppData ? path.join(localAppData, `Send2Me${suffix}`, 'update_restart.flag') : '',
     ];
 
     if (!preserveDevVersion) {
       candidates.push(
-        appData ? path.join(appData, 'send2me', 'version_override.txt') : '',
-        appData ? path.join(appData, 'send2me', 'post_update_show.flag') : '',
-        localAppData ? path.join(localAppData, 'Send2Me', 'installed_version.txt') : '',
-        localAppData ? path.join(localAppData, 'Send2Me', 'post_update_show.flag') : ''
+        appData ? path.join(appData, `send2me${suffix}`, 'version_override.txt') : '',
+        appData ? path.join(appData, `send2me${suffix}`, 'post_update_show.flag') : '',
+        localAppData ? path.join(localAppData, `Send2Me${suffix}`, 'installed_version.txt') : '',
+        localAppData ? path.join(localAppData, `Send2Me${suffix}`, 'post_update_show.flag') : ''
       );
     }
+
+    // Sweep stale dev-session lock files from previous force-killed terminals
+    try {
+      const tmpRoot = os.tmpdir();
+      for (const entry of fs.readdirSync(tmpRoot)) {
+        if (entry.startsWith('send2me-dev-session.json.') && entry.endsWith('.lock')) {
+          const lockFile = path.join(tmpRoot, entry);
+          const stat = fs.statSync(lockFile);
+          if (Date.now() - stat.mtimeMs > 60 * 60 * 1000) {
+            fs.unlinkSync(lockFile);
+          }
+        }
+      }
+    } catch {}
 
     for (const flagPath of candidates.filter(Boolean)) {
       if (fs.existsSync(flagPath)) {
@@ -488,8 +509,8 @@ export function cleanLingeringProcesses(opts = {}) {
 
 export async function main() {
   const args = new Set(process.argv.slice(2));
-  const devOnly = args.has('--dev-only');
   const all = args.has('--all') || args.has('--include-installed');
+  const devOnly = args.has('--dev-only') || !all;
 
   cleanLingeringProcesses({ devOnly, all, includeSupport: true, includeWatchdogs: true });
 

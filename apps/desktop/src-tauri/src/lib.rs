@@ -330,9 +330,7 @@ fn cmd_enforce_hardware_ban(app: AppHandle, reason: Option<String>) -> Result<()
             .to_string()
     });
     hardware::enforce_local_hardware_ban(&r);
-    if let Some(tray) = app.tray_by_id("main-tray") {
-        let _ = tray.set_tooltip(Some("Banned"));
-    }
+    refresh_tray_state(&app);
     let _ = app.emit(
         "send2me-hardware-ban-changed",
         serde_json::json!({ "is_banned": true, "reason": &r }),
@@ -343,7 +341,7 @@ fn cmd_enforce_hardware_ban(app: AppHandle, reason: Option<String>) -> Result<()
 #[tauri::command]
 fn cmd_lift_hardware_ban(app: AppHandle) -> Result<(), String> {
     hardware::lift_local_hardware_ban();
-    refresh_tray_tooltip(&app);
+    refresh_tray_state(&app);
     let _ = app.emit(
         "send2me-hardware-ban-changed",
         serde_json::json!({ "is_banned": false }),
@@ -352,6 +350,9 @@ fn cmd_lift_hardware_ban(app: AppHandle) -> Result<(), String> {
 }
 
 pub fn format_tray_tooltip() -> String {
+    if hardware::check_is_hardware_banned() {
+        return "Banned".to_string();
+    }
     format!("S2M V{}", ota::resolve_current_version())
 }
 
@@ -366,13 +367,11 @@ pub fn refresh_tray_tooltip(app: &AppHandle) {
 pub fn refresh_tray_tooltip(_app: &AppHandle) {}
 
 #[cfg(desktop)]
-pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
-    use tauri::tray::{TrayIconBuilder, TrayIconEvent};
+fn build_tray_menu(app: &AppHandle) -> Result<Option<tauri::menu::Menu<tauri::Wry>>, String> {
     use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-    use tauri::{Manager, Emitter};
 
-    if app.tray_by_id("main-tray").is_some() {
-        return Ok(());
+    if hardware::check_is_hardware_banned() {
+        return Ok(None);
     }
 
     // 1. Primary Actions
@@ -414,9 +413,44 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
     ])
     .map_err(|e| e.to_string())?;
 
+    Ok(Some(menu))
+}
+
+#[cfg(desktop)]
+pub fn refresh_tray_state(app: &AppHandle) {
+    refresh_tray_tooltip(app);
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        match build_tray_menu(app) {
+            Ok(Some(menu)) => {
+                let _ = tray.set_menu(Some(menu));
+            }
+            Ok(None) => {
+                let _ = tray.set_menu(None::<tauri::menu::Menu<tauri::Wry>>);
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+#[cfg(not(desktop))]
+pub fn refresh_tray_state(_app: &AppHandle) {}
+
+#[cfg(desktop)]
+pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
+    use tauri::tray::{TrayIconBuilder, TrayIconEvent};
+    use tauri::{Manager, Emitter};
+
+    if app.tray_by_id("main-tray").is_some() {
+        refresh_tray_state(app);
+        return Ok(());
+    }
+
     let mut builder = TrayIconBuilder::with_id("main-tray")
-        .tooltip(&format_tray_tooltip())
-        .menu(&menu);
+        .tooltip(&format_tray_tooltip());
+
+    if let Some(menu) = build_tray_menu(app)? {
+        builder = builder.menu(&menu);
+    }
 
     if let Some(icon) = app.default_window_icon().cloned() {
         builder = builder.icon(icon);
@@ -424,6 +458,9 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
 
     builder
         .on_menu_event(|app, event| {
+            if hardware::check_is_hardware_banned() {
+                return;
+            }
             match event.id.as_ref() {
                 "open_downloads" => {
                     let settings = services::settings_service::get_settings();
@@ -763,7 +800,7 @@ pub fn run() {
             let filter = tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| {
                     tracing_subscriber::EnvFilter::new(
-                        "send2me=info,desktop_lib=info,network=info,sync=info,transfer=info,p2p_drive=info,protocol=info,storage=info,swarm_discovery=warn,mainline=warn,iroh_net=warn,warn"
+                        "send2me=info,desktop_lib=info,network=info,sync=info,transfer=info,p2p_drive=info,protocol=info,storage=info,swarm_discovery=error,mainline=error,iroh_net=error,iroh=error,iroh_quinn=error,netwatch=error,error"
                     )
                 });
 
@@ -884,6 +921,12 @@ pub fn run() {
                 }
             }
             let _ = ota::clean_superseded_old_binaries();
+            {
+                let dl_folder = cached_settings.blocking_read().downloads_folder.clone();
+                std::thread::spawn(move || {
+                    services::receiver::sweep_orphaned_temp_files(&dl_folder);
+                });
+            }
             let auto_start_pref = cached_settings.blocking_read().auto_start;
             autostart::sync_autostart_on_boot(auto_start_pref);
 
@@ -891,7 +934,13 @@ pub fn run() {
             services::sync_state_manager::start_sync_state_manager(manifest_db.clone(), app.handle().clone());
 
             // Start the folder watcher daemon for real-time background syncing
-            services::folder_watcher_service::spawn(app.handle().clone(), sync_manager.clone(), manifest_db.clone(), ignore_cache.clone());
+            services::folder_watcher_service::spawn(
+                app.handle().clone(),
+                sync_manager.clone(),
+                manifest_db.clone(),
+                ignore_cache.clone(),
+                cached_settings.clone(),
+            );
             
             // Start the recovery engine for stale sync intents
             {
@@ -919,10 +968,19 @@ pub fn run() {
             services::orphan_sweeper::spawn(cached_settings.clone(), transfer_manager.registry());
             
             // Continuous Pipeline maintainer for bonded devices
-            services::pipeline_maintainer::spawn(sync_manager.clone(), network_manager.clone());
+            services::pipeline_maintainer::spawn(
+                sync_manager.clone(),
+                network_manager.clone(),
+                cached_settings.clone(),
+            );
             
             // Continuous Live Status Monitor
-            services::network_health_monitor::spawn(app.handle().clone(), sync_manager.clone(), network_manager.clone());
+            services::network_health_monitor::spawn(
+                app.handle().clone(),
+                sync_manager.clone(),
+                network_manager.clone(),
+                cached_settings.clone(),
+            );
 
             let hostname_env = std::env::var("COMPUTERNAME")
                 .unwrap_or_else(|_| std::env::var("HOSTNAME").unwrap_or_else(|_| "This PC".into()));
@@ -934,6 +992,7 @@ pub fn run() {
                 hostname: hostname_env,
                 os: std::env::consts::OS.into(),
                 device_type: "desktop".into(),
+                hardware_id: Some(hardware::get_or_init_silicon_hardware_id()),
             };
             
             let beacon_shutdown = discovery_shutdown.clone();
@@ -946,8 +1005,15 @@ pub fn run() {
 
             let peer_registry_clone = peer_registry.clone();
             let listen_shutdown = discovery_shutdown.clone();
+            let (peer_tx, mut peer_rx) = tokio::sync::mpsc::unbounded_channel();
+            let app_handle_peers = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                match Discovery::start_listening(peer_registry_clone, listen_shutdown).await {
+                while let Some(snapshot) = peer_rx.recv().await {
+                    let _ = app_handle_peers.emit("peers-updated", snapshot);
+                }
+            });
+            tauri::async_runtime::spawn(async move {
+                match Discovery::start_listening_with_events(peer_registry_clone, listen_shutdown, Some(peer_tx)).await {
                     Ok(_handle) => {},
                     Err(e) => tracing::error!("Discovery listen setup failed: {}", e),
                 }
@@ -1045,10 +1111,17 @@ pub fn run() {
             get_active_transfers,
             cancel_transfer,
             pause_transfer,
+            dismiss_transfer,
+            clear_finished_transfers,
+            services::receiver::get_disk_space_info,
             get_transfer_history,
             clear_history,
+            delete_history_record,
+            open_history_file_location,
             get_settings_cached,
             update_settings,
+            open_receive_folder,
+            get_system_concurrency_profile,
             get_network_status,
             get_peers,
             respond_to_transfer,
@@ -1064,11 +1137,14 @@ pub fn run() {
             services::sync_service::get_action_history,
             services::sync_service::get_sync_queue,
             services::sync_service::test_sync_bridge,
+            services::sync_service::open_sync_folder,
+            services::p2p_drive_service::get_drive_state,
             services::p2p_drive_service::start_drive_room,
             services::p2p_drive_service::close_drive_room,
             services::p2p_drive_service::add_virtual_file,
             services::p2p_drive_service::remove_virtual_file,
             services::p2p_drive_service::join_drive_room,
+            services::p2p_drive_service::leave_drive_room,
             services::p2p_drive_service::request_download,
             services::p2p_drive_service::request_upload,
             services::p2p_drive_service::approve_request,

@@ -17,6 +17,8 @@ pub struct Device {
     pub is_trusted: bool,
     #[serde(rename = "pairingCode")]
     pub pairing_code: Option<String>,
+    #[serde(rename = "hardwareId", default)]
+    pub hardware_id: Option<String>,
 }
 
 fn local_hostname() -> String {
@@ -34,6 +36,7 @@ pub fn get_local_device(state: State<'_, AppState>) -> Device {
         last_seen: None,
         is_trusted: true,
         pairing_code: Some(state.network_manager.pairing_code.clone()),
+        hardware_id: Some(crate::hardware::get_or_init_silicon_hardware_id()),
     }
 }
 
@@ -47,11 +50,35 @@ fn trusted_devices_path() -> std::path::PathBuf {
 }
 
 #[tauri::command]
-pub async fn get_trusted_devices(_state: State<'_, AppState>) -> Result<Vec<Device>, String> {
+pub async fn get_trusted_devices(state: State<'_, AppState>) -> Result<Vec<Device>, String> {
     let path = trusted_devices_path();
     if path.exists() {
         if let Ok(data) = std::fs::read_to_string(&path) {
-            if let Ok(devices) = serde_json::from_str::<Vec<Device>>(&data) {
+            if let Ok(mut devices) = serde_json::from_str::<Vec<Device>>(&data) {
+                let registry = state.peer_registry.read().await;
+                let mut updated = false;
+                for dev in &mut devices {
+                    if dev.hardware_id.is_none() {
+                        if let Some((b, _)) = registry.values().find(|(b, _)| {
+                            b.node_id == dev.id
+                                || dev
+                                    .pairing_code
+                                    .as_deref()
+                                    .is_some_and(|c| b.pairing_code.eq_ignore_ascii_case(c))
+                        }) {
+                            if b.hardware_id.is_some() {
+                                dev.hardware_id = b.hardware_id.clone();
+                                updated = true;
+                            }
+                        }
+                    }
+                }
+                drop(registry);
+                if updated {
+                    if let Ok(json) = serde_json::to_string_pretty(&devices) {
+                        let _ = std::fs::write(&path, json);
+                    }
+                }
                 return Ok(devices);
             }
         }
@@ -94,6 +121,7 @@ pub async fn scan_nearby_devices(state: State<'_, AppState>) -> Result<Vec<Devic
             last_seen: Some(format!("{}s ago", seen_at.elapsed().as_secs())),
             is_trusted: false,
             pairing_code: Some(beacon.pairing_code.clone()),
+            hardware_id: beacon.hardware_id.clone(),
         }
     }).collect();
     
@@ -128,13 +156,25 @@ pub async fn pair_device(id: String, state: State<'_, AppState>) -> Result<(), S
     }).map(|(b, _)| b.clone());
     drop(registry);
 
-    let (node_id, hostname, os, device_type) = if let Some(b) = beacon {
-        (b.node_id.clone(), b.hostname.clone(), b.os.clone(), b.device_type.clone())
+    let (node_id, hostname, os, device_type, hardware_id) = if let Some(b) = beacon {
+        (
+            b.node_id.clone(),
+            b.hostname.clone(),
+            b.os.clone(),
+            b.device_type.clone(),
+            b.hardware_id.clone(),
+        )
     } else {
         let node_id = state.network_manager.resolve_code_mapping(&id).await
             .map(|n| n.to_string())
             .map_err(|e| format!("Device not found: {}", e))?;
-        (node_id, format!("Device {}", id.to_uppercase()), "unknown".into(), "desktop".into())
+        (
+            node_id,
+            format!("Device {}", id.to_uppercase()),
+            "unknown".into(),
+            "desktop".into(),
+            None,
+        )
     };
 
     add_trusted_device(Device {
@@ -146,6 +186,7 @@ pub async fn pair_device(id: String, state: State<'_, AppState>) -> Result<(), S
         last_seen: Some(chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()),
         is_trusted: true,
         pairing_code: Some(id.to_uppercase()),
+        hardware_id,
     })
 }
 

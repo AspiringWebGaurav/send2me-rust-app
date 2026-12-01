@@ -47,6 +47,15 @@ pub fn start_sync_state_manager(db: Arc<ManifestDb>, app_handle: AppHandle) {
         info!("Sync State Manager started. Listening for file events...");
 
         loop {
+            let debounce_fut = async {
+                if pending_events.is_empty() {
+                    // Event-driven: zero wakeups / zero CPU when idle
+                    std::future::pending::<()>().await;
+                } else {
+                    sleep(Duration::from_millis(500)).await;
+                }
+            };
+
             tokio::select! {
                 Some(event) = rx.recv() => {
                     let key = match &event {
@@ -58,7 +67,7 @@ pub fn start_sync_state_manager(db: Arc<ManifestDb>, app_handle: AppHandle) {
                         last_updated: Instant::now(),
                     });
                 }
-                _ = sleep(Duration::from_millis(500)) => {
+                _ = debounce_fut => {
                     // Check for events that have been quiet for > 2 seconds (Windows Copy Completion)
                     let now = Instant::now();
                     let mut to_process = Vec::new();
@@ -128,25 +137,52 @@ impl SyncStateManager {
 
                     let mut blake3_hash = None;
                     let mut size = 0;
+                    let mut mtime_ns = 0;
                     
                     if intent_str == "Create" || intent_str == "Modify" {
-                        // Check if file is still locked by OS (e.g. still copying). If it fails to open, we abort and let the watcher re-trigger it later.
+                        if sync::is_ignored_sync_file(&absolute_path) {
+                            return;
+                        }
+                        let Ok(metadata) = std::fs::metadata(&absolute_path) else {
+                            return;
+                        };
+                        if metadata.is_dir() {
+                            return;
+                        }
+                        // Check if file is still locked by OS (e.g. still copying). If it fails to open, abort and let watcher retry.
                         if let Err(e) = std::fs::File::open(&absolute_path) {
                             warn!("File {} is locked or inaccessible (possibly still copying): {}. Will retry on next event.", absolute_path.display(), e);
                             return;
                         }
 
-                        if let Ok(metadata) = std::fs::metadata(&absolute_path) {
-                            size = metadata.len();
+                        size = metadata.len();
+                        mtime_ns = sync::file_mtime_ns(&metadata);
+
+                        // Zero-SSD-Wear Fast Path: skip hashing & DB write when (size, modified_ns) matches existing manifest
+                        if let Some(existing) = &existing_file {
+                            if !existing.is_deleted
+                                && existing.size == size
+                                && existing.modified_ns != 0
+                                && existing.modified_ns == mtime_ns
+                                && existing.blake3_hash.is_some()
+                            {
+                                debug!("File {} metadata unchanged ({}B, {}ns), skipping SSD read", relative_path, size, mtime_ns);
+                                return;
+                            }
                         }
+
                         if let Ok(hash) = calculate_blake3(&absolute_path) {
                             blake3_hash = Some(hash);
                         }
                         
-                        // Prevent Sync Echo
+                        // Prevent Sync Echo (identical hash)
                         if let Some(existing) = &existing_file {
                             if !existing.is_deleted && existing.size == size && existing.blake3_hash == blake3_hash {
-                                debug!("File {} is identical to DB, ignoring event to prevent echo", relative_path);
+                                debug!("File {} hash identical to DB, ignoring event to prevent echo", relative_path);
+                                if existing.modified_ns != mtime_ns {
+                                    let updated = FileRecord { modified_ns: mtime_ns, ..existing.clone() };
+                                    let _ = db.upsert_file(&updated);
+                                }
                                 return;
                             }
                         }
@@ -156,6 +192,14 @@ impl SyncStateManager {
                                 return;
                             }
                         }
+                    } else if intent_str == "Rename" {
+                        if let Some(ref np) = new_abs_path {
+                            mtime_ns = sync::read_mtime_ns(np);
+                            if let Ok(m) = std::fs::metadata(np) {
+                                size = m.len();
+                            }
+                        }
+                        blake3_hash = existing_file.as_ref().and_then(|f| f.blake3_hash.clone());
                     }
 
                     // Upsert FileRecord
@@ -167,6 +211,7 @@ impl SyncStateManager {
                         revision,
                         size,
                         is_deleted: intent_str == "Delete",
+                        modified_ns: mtime_ns,
                     };
                     
                     if let Err(e) = db.upsert_file(&file_record) {

@@ -10,7 +10,8 @@ pub struct BootSweeper;
 impl BootSweeper {
     pub fn perform_sweep(folder_path: &Path, db: Arc<ManifestDb>) -> std::io::Result<()> {
         let folder_base = folder_path.to_string_lossy().to_string();
-        
+        let _ = db.reset_inflight_to_pending_on_boot();
+
         let folder_id = match db.upsert_folder(&folder_base, "bonded") {
             Ok(id) => id,
             Err(e) => {
@@ -47,20 +48,24 @@ impl BootSweeper {
             };
 
             for entry in entries.flatten() {
-                let file_name = entry.file_name();
-                if file_name == "desktop.ini" || file_name == ".sync_trash" {
-                    continue;
-                }
-                // Skip temporary sync files
-                let file_name_str = file_name.to_string_lossy();
-                if file_name_str.starts_with(".sync.tmp.") {
-                    continue;
-                }
-                if file_name_str.starts_with("unconfirmed_transfer_") || file_name_str.ends_with(".send2me.secret") {
+                let path = entry.path();
+                let file_name_str = entry.file_name().to_string_lossy().to_string();
+
+                // Auto-sweep stale temporary sync/transfer files left behind by crashes
+                if file_name_str.contains(".sync.tmp")
+                    || file_name_str.starts_with("unconfirmed_transfer_")
+                    || file_name_str.ends_with(".send2me.secret")
+                {
+                    if path.is_file() {
+                        let _ = std::fs::remove_file(&path);
+                    }
                     continue;
                 }
 
-                let path = entry.path();
+                if crate::is_ignored_sync_file(&path) {
+                    continue;
+                }
+
                 let relative_path = match path.strip_prefix(folder_path) {
                     Ok(p) => p.to_string_lossy().replace('\\', "/"),
                     Err(_) => continue,
@@ -72,22 +77,38 @@ impl BootSweeper {
                     } else {
                         disk_files_visited.insert(relative_path.clone());
                         let size = meta.len();
+                        let mtime_ns = crate::file_mtime_ns(&meta);
 
                         let mut calculated_hash = None;
                         let mut intent = None;
                         let mut existing_record = None;
 
                         if let Some(record) = db_files.get(&relative_path) {
-                            // File is in DB and on Disk. Check size.
+                            // Zero-SSD-Wear Fast Path:
+                            // If size & modified_ns both match the stored manifest, skip BLAKE3 disk read!
+                            if !record.is_deleted
+                                && record.size == size
+                                && record.modified_ns != 0
+                                && record.modified_ns == mtime_ns
+                                && record.blake3_hash.is_some()
+                            {
+                                continue;
+                            }
+
                             if record.size != size {
                                 intent = Some("Modify");
-                            } else {
-                                // Size matches, calculate Blake3 hash to be sure
-                                if let Ok(hash) = calculate_blake3(&path) {
-                                    calculated_hash = Some(hash.clone());
-                                    if record.blake3_hash.as_deref() != Some(hash.as_str()) {
-                                        intent = Some("Modify");
-                                    }
+                            } else if let Ok(hash) = calculate_blake3(&path) {
+                                calculated_hash = Some(hash.clone());
+                                if record.blake3_hash.as_deref() != Some(hash.as_str()) {
+                                    intent = Some("Modify");
+                                } else if record.modified_ns != mtime_ns {
+                                    // Hash is identical (e.g. legacy DB backfill or touched mtime) —
+                                    // silently record mtime_ns without queueing a spurious transfer.
+                                    let updated = FileRecord {
+                                        modified_ns: mtime_ns,
+                                        ..record.clone()
+                                    };
+                                    let _ = db.upsert_file(&updated);
                                 }
                             }
                             existing_record = Some(record.clone());
@@ -112,6 +133,7 @@ impl BootSweeper {
                                 revision,
                                 size,
                                 is_deleted: false,
+                                modified_ns: mtime_ns,
                             };
                             
                             if let Err(e) = db.upsert_file(&file_record) {
@@ -151,6 +173,7 @@ impl BootSweeper {
                     revision,
                     size: 0,
                     is_deleted: true,
+                    modified_ns: 0,
                 };
                 if let Err(e) = db.upsert_file(&file_record) {
                     tracing::error!("BootSweeper failed to upsert delete for {}: {}", rel_path, e);

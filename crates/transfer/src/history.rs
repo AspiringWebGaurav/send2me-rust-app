@@ -14,6 +14,8 @@ pub struct HistoryRecord {
     pub status: String,
     pub timestamp: String,
     pub duration_seconds: u64,
+    #[serde(default)]
+    pub file_path: Option<String>,
 }
 
 pub struct HistoryManager {
@@ -66,6 +68,16 @@ impl HistoryManager {
     pub fn clear(&mut self) {
         self.records.clear();
         self.save();
+    }
+
+    pub fn remove_record(&mut self, id: &str) -> bool {
+        let before = self.records.len();
+        self.records.retain(|r| r.id != id && r.transfer_id != id);
+        let removed = self.records.len() != before;
+        if removed {
+            self.save();
+        }
+        removed
     }
 }
 

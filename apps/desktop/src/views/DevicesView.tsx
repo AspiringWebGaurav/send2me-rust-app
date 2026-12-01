@@ -18,6 +18,7 @@ import { useNavigationStore } from '../stores/useNavigationStore';
 import { useNotificationStore } from '../stores/useNotificationStore';
 import { usePeersPolling } from '../hooks/usePeersPolling';
 import { sanitizePairingCode } from '../lib/pairing';
+import { ConfirmModal } from '../components/ConfirmModal';
 
 export const DevicesView: React.FC = () => {
   const localDevice = useDeviceStore((s) => s.localDevice);
@@ -223,52 +224,28 @@ export const DevicesView: React.FC = () => {
                   </div>
 
                   <div className="flex items-center justify-between pt-2 border-t border-zinc-100 dark:border-zinc-800/80">
-                    {confirmDeleteId === dev.id ? (
-                      <div className="flex items-center gap-1.5 w-full justify-end">
-                        <span className="text-[10.5px] font-mono-tabular text-zinc-500 mr-auto">
-                          Remove?
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => void handleDelete(dev.id)}
-                          className="h-6 px-2 rounded bg-red-600 text-white text-[10px] font-mono-tabular font-bold cursor-pointer"
-                        >
-                          Yes
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteId(null)}
-                          className="h-6 px-2 rounded border border-zinc-200 dark:border-zinc-700 text-[10px] font-mono-tabular cursor-pointer"
-                        >
-                          No
-                        </button>
-                      </div>
-                    ) : (
-                      <>
-                        <span className="text-[10px] font-mono-tabular text-zinc-400 truncate max-w-[115px]">
-                          {dev.lastSeen ? `Seen ${dev.lastSeen.split(' ')[0]}` : 'Paired'}
-                        </span>
-                        <div className="flex items-center gap-1">
-                          <button
-                            type="button"
-                            disabled={!isOnline || !dev.pairingCode || sendingDeviceId === dev.id}
-                            onClick={() => void handleSendToDevice(dev.id, dev.pairingCode)}
-                            className="h-7 px-2.5 rounded border border-zinc-200 dark:border-zinc-700 text-[11px] font-mono-tabular font-semibold text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
-                          >
-                            <Send className="w-3 h-3" />
-                            <span>{sendingDeviceId === dev.id ? 'Starting' : 'Send'}</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteId(dev.id)}
-                            title="Remove paired device"
-                            className="w-7 h-7 rounded flex items-center justify-center text-zinc-400 hover:text-red-500 cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </>
-                    )}
+                    <span className="text-[10px] font-mono-tabular text-zinc-400 truncate max-w-[115px]">
+                      {dev.lastSeen ? `Seen ${dev.lastSeen.split(' ')[0]}` : 'Paired'}
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={!isOnline || !dev.pairingCode || sendingDeviceId === dev.id}
+                        onClick={() => void handleSendToDevice(dev.id, dev.pairingCode)}
+                        className="h-7 px-2.5 rounded border border-zinc-200 dark:border-zinc-700 text-[11px] font-mono-tabular font-semibold text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                      >
+                        <Send className="w-3 h-3" />
+                        <span>{sendingDeviceId === dev.id ? 'Starting' : 'Send'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteId(dev.id)}
+                        title="Remove paired device"
+                        className="w-7 h-7 rounded flex items-center justify-center text-zinc-400 hover:text-red-500 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
                 </div>
               );
@@ -276,6 +253,18 @@ export const DevicesView: React.FC = () => {
           </div>
         )}
       </div>
+
+      <ConfirmModal
+        isOpen={confirmDeleteId !== null}
+        onClose={() => setConfirmDeleteId(null)}
+        onConfirm={async () => {
+          if (confirmDeleteId) await handleDelete(confirmDeleteId);
+        }}
+        tone="danger"
+        title="Remove Paired Device?"
+        description="This device will no longer be trusted for automatic pairing or folder sync."
+        confirmLabel="Remove Device"
+      />
     </div>
   );
 };

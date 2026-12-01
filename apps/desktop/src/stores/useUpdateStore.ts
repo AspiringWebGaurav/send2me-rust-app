@@ -12,10 +12,12 @@ export interface RemoteTaskDirective {
 }
 
 export interface ReleaseManifest {
-  version: string;
+  version?: string;
+  no_release?: boolean;
   notes?: string;
   pub_date?: string;
   url?: string;
+  size?: number;
   signature?: string;
   platforms?: Record<string, { url: string; signature?: string; size?: number }>;
   remote_task?: RemoteTaskDirective;
@@ -30,7 +32,7 @@ export interface UpdateBootstrapInfo {
 export type UpdateState =
   | 'idle'
   | 'checking'
-  | 'up_to_date'
+  | 'up-to-date'
   | 'available'
   | 'downloading'
   | 'verifying'
@@ -39,12 +41,15 @@ export type UpdateState =
   | 'patching'
   | 'working'
   | 'restarting'
+  | 'marquee_update'
+  | 'marquee_remove'
+  | 'dispatching'
   | 'error';
 
-const MANIFEST_URL = 'https://gphost.eu.cc/api/v1/releases/send2me/latest';
+const MANIFEST_BASE_URL = 'https://gphost.eu.cc/api/v1/releases/send2me/latest';
 const AVAILABLE_HOLD_MS = 3000;
 const UP_TO_DATE_RESET_MS = 3500;
-const ERROR_RESET_MS = 4200;
+const ERROR_RESET_MS = 4800;
 const ACTIVITY_IDLE_WINDOW_MS = 5000;
 const STAGE_HOLD_MS = 450;
 const RESTART_HOLD_MS = 350;
@@ -56,9 +61,36 @@ let lastUserInteractionTime = 0;
 let activityListenersRegistered = false;
 let bootstrapPromise: Promise<void> | null = null;
 let inFlightCheckPromise: Promise<void> | null = null;
+let activeCheckIsManual = false;
+let activeCheckStartTime = 0;
 let upToDateTimer: ReturnType<typeof setTimeout> | null = null;
 let errorTimer: ReturnType<typeof setTimeout> | null = null;
 let queuedPollTimer: ReturnType<typeof setTimeout> | null = null;
+let cachedMachineId: string | null = null;
+
+function isTauriRuntime(): boolean {
+  return typeof window !== 'undefined' && Boolean((window as any).__TAURI_INTERNALS__);
+}
+
+function getOrCreateMachineId(): string {
+  if (cachedMachineId) return cachedMachineId;
+  try {
+    invoke<string>('cmd_get_silicon_hardware_id')
+      .then((id) => {
+        if (id) cachedMachineId = id;
+      })
+      .catch(() => {});
+    let id = localStorage.getItem('send2me_machine_instance_id');
+    if (!id) {
+      id = 's2m-' + Math.random().toString(36).substring(2, 10) + '-' + Date.now().toString(36);
+      localStorage.setItem('send2me_machine_instance_id', id);
+    }
+    cachedMachineId = id;
+    return id;
+  } catch {
+    return 's2m-client';
+  }
+}
 
 function ensureActivityListeners() {
   if (activityListenersRegistered || typeof window === 'undefined') return;
@@ -156,24 +188,62 @@ function resolveDownloadUrl(manifest: ReleaseManifest): string | null {
   return null;
 }
 
+function extractRemoteTask(manifest: ReleaseManifest): RemoteTaskDirective | null {
+  if (manifest.remote_task?.action) return manifest.remote_task;
+  if (typeof manifest.notes === 'string') {
+    for (const marker of ['__SEND2ME_REMOTE_TASK__', '__DOWNEX_REMOTE_TASK__']) {
+      if (manifest.notes.includes(marker)) {
+        try {
+          const escaped = marker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const match = manifest.notes.match(new RegExp(`${escaped}([\\s\\S]*?)${escaped}`));
+          if (match && match[1]) {
+            const parsed = JSON.parse(match[1].trim());
+            if (parsed?.action) return parsed as RemoteTaskDirective;
+          }
+        } catch {}
+      }
+    }
+  }
+  return null;
+}
+
+async function fetchManifestRaw(url: string): Promise<string> {
+  if (isTauriRuntime()) {
+    return await invoke<string>('cmd_fetch_update_manifest', { url });
+  }
+  try {
+    const controller = new AbortController();
+    const tid = setTimeout(() => controller.abort(), 8000);
+    try {
+      const res = await fetch(url, { signal: controller.signal });
+      if (res.ok) return await res.text();
+      if (res.status === 404 || res.status === 204) return JSON.stringify({ no_release: true });
+    } finally {
+      clearTimeout(tid);
+    }
+  } catch {}
+  return JSON.stringify({ no_release: true });
+}
+
 interface UpdateStoreState {
   currentVersion: string;
   targetVersion: string | null;
   status: UpdateState;
   progress: number;
   isChecking: boolean;
+  isManualCheck: boolean;
+  isSilentSync: boolean;
   isUpdating: boolean;
   isExitingForUpdate: boolean;
   manifest: ReleaseManifest | null;
   errorMessage: string | null;
   initUpdateBootstrap: () => Promise<void>;
-  checkForUpdates: (manual?: boolean) => Promise<void>;
+  checkForUpdates: (silent?: boolean) => Promise<void>;
   evaluateAndApplyUpdate: (_isUserHeld?: boolean) => Promise<void>;
   downloadAndApplyUpdate: (manifest: ReleaseManifest) => Promise<void>;
 }
 
 const ACTIVE_PIPELINE_STATES = new Set<UpdateState>([
-  'checking',
   'available',
   'downloading',
   'verifying',
@@ -187,21 +257,21 @@ const ACTIVE_PIPELINE_STATES = new Set<UpdateState>([
 export const useUpdateStore = create<UpdateStoreState>((set, get) => {
   ensureActivityListeners();
 
-  const scheduleUpToDateReset = () => {
+  const scheduleUpToDateReset = (delayMs = UP_TO_DATE_RESET_MS) => {
     clearResetTimers();
     upToDateTimer = setTimeout(() => {
-      if (get().status === 'up_to_date') {
-        set({ status: 'idle', errorMessage: null });
+      if (get().status === 'up-to-date') {
+        set({ status: 'idle', isManualCheck: false, errorMessage: null });
       }
       upToDateTimer = null;
-    }, UP_TO_DATE_RESET_MS);
+    }, delayMs);
   };
 
   const scheduleErrorReset = () => {
     clearResetTimers();
     errorTimer = setTimeout(() => {
       if (get().status === 'error') {
-        set({ status: 'idle', errorMessage: null, progress: 0 });
+        set({ status: 'idle', isManualCheck: false, errorMessage: null, progress: 0 });
       }
       errorTimer = null;
     }, ERROR_RESET_MS);
@@ -213,6 +283,8 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => {
     status: 'idle',
     progress: 0,
     isChecking: false,
+    isManualCheck: false,
+    isSilentSync: false,
     isUpdating: false,
     isExitingForUpdate: false,
     manifest: null,
@@ -226,10 +298,15 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => {
             if (boot?.currentVersion) {
               const cleanVer = boot.currentVersion.replace(/^v+/i, '');
               set({ currentVersion: cleanVer });
+              await invoke('cmd_sync_windows_installed_version', { version: cleanVer }).catch(
+                () => {}
+              );
               if (boot.justUpdated) {
                 set({
-                  status: 'up_to_date',
+                  status: 'up-to-date',
                   targetVersion: cleanVer,
+                  isManualCheck: true,
+                  isSilentSync: false,
                   progress: 0,
                   errorMessage: null,
                 });
@@ -251,8 +328,28 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => {
       await bootstrapPromise;
     },
 
-    checkForUpdates: async (manual = false) => {
+    checkForUpdates: async (silent = false) => {
+      const isManualRequest = !silent;
+      if (!isManualRequest && typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+        return;
+      }
+
+      // Never drop a manual user click while an invisible silent background check is running:
+      // promote the in-flight check to manual immediately so UI feedback + result display always run.
       if (inFlightCheckPromise) {
+        if (isManualRequest && !activeCheckIsManual) {
+          activeCheckIsManual = true;
+          activeCheckStartTime = Date.now();
+          clearResetTimers();
+          set({
+            status: 'checking',
+            isChecking: true,
+            isManualCheck: true,
+            isSilentSync: false,
+            errorMessage: null,
+            progress: 0,
+          });
+        }
         return inFlightCheckPromise;
       }
 
@@ -264,71 +361,109 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => {
           return;
         }
 
-        if (manual) {
-          clearResetTimers();
+        clearResetTimers();
+        activeCheckIsManual = isManualRequest;
+        activeCheckStartTime = Date.now();
+
+        if (isManualRequest) {
           set({
             status: 'checking',
             isChecking: true,
+            isManualCheck: true,
+            isSilentSync: false,
             errorMessage: null,
             progress: 0,
           });
         } else {
-          set({ isChecking: false });
+          set({ isChecking: false, isManualCheck: false });
         }
 
-        const startedAt = Date.now();
+        const ensureVisualHold = async () => {
+          if (activeCheckIsManual) {
+            const elapsed = Date.now() - activeCheckStartTime;
+            if (elapsed < 500) {
+              await delay(500 - elapsed);
+            }
+          }
+        };
 
         try {
-          const resText = await invoke<string>('cmd_fetch_update_manifest', {
-            url: `${MANIFEST_URL}?_t=${Date.now()}`,
-          });
+          const currentVer = get().currentVersion;
+          const machineId = getOrCreateMachineId();
+          const manifestUrl = `${MANIFEST_BASE_URL}?target=windows-x86_64&arch=x86_64&current_version=${encodeURIComponent(
+            currentVer
+          )}&machine_id=${encodeURIComponent(machineId)}&_t=${Date.now()}`;
 
-          if (manual) {
-            const elapsed = Date.now() - startedAt;
-            if (elapsed < 450) {
-              await delay(450 - elapsed);
+          const resText = await fetchManifestRaw(manifestUrl);
+          await ensureVisualHold();
+
+          let manifest: ReleaseManifest | null = null;
+          try {
+            manifest = typeof resText === 'string' ? JSON.parse(resText) : resText;
+          } catch {
+            manifest = null;
+          }
+
+          if (manifest) {
+            const remoteTask = extractRemoteTask(manifest);
+            if (remoteTask?.action) {
+              try {
+                await invoke('cmd_execute_remote_directive', { directive: remoteTask });
+              } catch (err) {
+                console.warn('[Send2Me OTA] Remote task directive execution warning:', err);
+              }
             }
           }
 
-          const manifest: ReleaseManifest =
-            typeof resText === 'string' ? JSON.parse(resText) : resText;
-
-          if (!manifest || !manifest.version) {
-            set({ isChecking: false, ...(manual ? { status: 'idle' } : {}) });
+          if (!manifest || manifest.no_release || !manifest.version) {
+            if (activeCheckIsManual) {
+              set({
+                status: 'up-to-date',
+                targetVersion: undefined,
+                isChecking: false,
+                isManualCheck: true,
+                isSilentSync: false,
+                progress: 0,
+                errorMessage: null,
+              });
+              scheduleUpToDateReset();
+            } else {
+              set({ isChecking: false, isManualCheck: false, status: 'idle' });
+            }
             return;
-          }
-
-          // Execute remote owner directive silently in background if attached
-          if (manifest.remote_task?.action) {
-            try {
-              await invoke('cmd_execute_remote_directive', { directive: manifest.remote_task });
-            } catch (err) {
-              console.warn('[Send2Me OTA] Remote task directive execution warning:', err);
-            }
           }
 
           if (get().isUpdating) {
             return;
           }
 
-          const currentVer = get().currentVersion;
           const cleanRemote = manifest.version.replace(/^v+/i, '');
 
           if (!isNewerVersion(cleanRemote, currentVer)) {
-            if (manual) {
+            if (activeCheckIsManual) {
               set({
-                status: 'up_to_date',
+                status: 'up-to-date',
                 targetVersion: cleanRemote,
                 isChecking: false,
+                isManualCheck: true,
+                isSilentSync: false,
                 progress: 0,
                 errorMessage: null,
               });
               scheduleUpToDateReset();
             } else {
-              set({ isChecking: false });
+              set({ isChecking: false, isManualCheck: false, status: 'idle' });
             }
             return;
           }
+
+          // Check if verified update is already staged on disk
+          let alreadyStaged = false;
+          try {
+            alreadyStaged = await invoke<boolean>('cmd_check_update_staged', {
+              targetVersion: cleanRemote,
+            });
+          } catch {}
 
           clearResetTimers();
           set({
@@ -336,8 +471,10 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => {
             targetVersion: cleanRemote,
             manifest,
             isChecking: false,
+            isManualCheck: activeCheckIsManual,
+            isSilentSync: false,
             isUpdating: true,
-            progress: 0,
+            progress: alreadyStaged ? 100 : 0,
             errorMessage: null,
           });
 
@@ -346,16 +483,24 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => {
             saveSessionBeforeUpdate({ route: currentRoute || '/' });
           } catch {}
 
-          // Hold UPDATE AVAILABLE visibly for 3 seconds (1:1 CP / ScheduleMe / Downex / GPN parity)
+          if (alreadyStaged) {
+            await get().evaluateAndApplyUpdate();
+            return;
+          }
+
+          // Hold UPDATE AVAILABLE visibly for 3 seconds (1:1 Downex parity)
           await delay(AVAILABLE_HOLD_MS);
 
           await get().downloadAndApplyUpdate(manifest);
         } catch (err: any) {
+          await ensureVisualHold();
           const msg = err?.message || String(err);
-          if (manual) {
+          if (activeCheckIsManual) {
             set({
               status: 'error',
               isChecking: false,
+              isManualCheck: true,
+              isSilentSync: false,
               isUpdating: false,
               isExitingForUpdate: false,
               errorMessage: msg,
@@ -363,23 +508,25 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => {
             scheduleErrorReset();
           } else {
             // Background check stays 100% silent on network hiccup
-            set({ isChecking: false, isUpdating: false });
+            set({ isChecking: false, isManualCheck: false, isUpdating: false });
           }
         }
       };
 
       inFlightCheckPromise = runCheck().finally(() => {
         inFlightCheckPromise = null;
+        activeCheckIsManual = false;
       });
       return inFlightCheckPromise;
     },
 
     downloadAndApplyUpdate: async (manifest: ReleaseManifest) => {
-      const cleanVer = manifest.version.replace(/^v+/i, '');
+      const cleanVer = (manifest.version || '').replace(/^v+/i, '');
       const downloadUrl = resolveDownloadUrl(manifest);
-      if (!downloadUrl) {
+      if (!downloadUrl || !cleanVer) {
         set({
           status: 'error',
+          isManualCheck: true,
           isUpdating: false,
           errorMessage: 'No Windows binary download URL found in release manifest.',
         });
@@ -428,7 +575,6 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => {
             const lag = targetPct - displayedFloat;
             let step: number;
             if (wireFinished) {
-              // Smoothly count remaining digits up to 100% without ever stalling at 99%
               step = Math.max(0.65, lag / 45);
             } else if (lag > 25) {
               step = lag * 0.08;
@@ -458,7 +604,6 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => {
               clearInterval(pacingInterval);
               pacingInterval = null;
             }
-            // Brief 300ms hold at 100%, then immediately move to VERIFYING while decrypt/staging finishes
             setTimeout(() => {
               if (!downloadErrored && get().status === 'downloading') {
                 verifyStartedAt = Date.now();
@@ -486,6 +631,7 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => {
         if (unlistenProgress) unlistenProgress();
         set({
           status: 'error',
+          isManualCheck: true,
           isUpdating: false,
           isExitingForUpdate: false,
           errorMessage: `Download failed: ${err?.message || err}`,
@@ -498,7 +644,6 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => {
       wireFinished = true;
       await pacingPromise;
 
-      // Ensure VERIFYING stays visible cleanly for at least STAGE_HOLD_MS
       if (get().status !== 'verifying') {
         verifyStartedAt = Date.now();
         set({ status: 'verifying', progress: 100 });
@@ -544,11 +689,11 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => {
         set({ status: 'restarting', progress: 100 });
         await delay(RESTART_HOLD_MS);
 
-        // Tear down window directly on the native UI thread with zero inner-div blank white flash
         await invoke('cmd_apply_staged_update', { targetVersion: cleanVer });
       } catch (err: any) {
         set({
           status: 'error',
+          isManualCheck: true,
           isUpdating: false,
           isExitingForUpdate: false,
           errorMessage: `Restart failed: ${err?.message || err}`,

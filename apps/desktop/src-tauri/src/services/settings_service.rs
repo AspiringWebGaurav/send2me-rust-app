@@ -96,8 +96,16 @@ pub async fn get_settings_cached(state: State<'_, AppState>) -> Result<AppSettin
 /// Tauri command: write settings to disk and update the in-memory cache.
 #[tauri::command]
 pub async fn update_settings(settings: AppSettings, state: State<'_, AppState>) -> Result<(), String> {
-    let path = settings_path();
     let data = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
+    {
+        let current = state.cached_settings.read().await;
+        if let Ok(current_data) = serde_json::to_string_pretty(&*current) {
+            if current_data == data {
+                return Ok(());
+            }
+        }
+    }
+    let path = settings_path();
     std::fs::write(&path, data).map_err(|e| e.to_string())?;
     crate::autostart::sync_autostart_on_boot(settings.auto_start);
     *state.cached_settings.write().await = settings;

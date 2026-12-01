@@ -238,7 +238,7 @@ export const Send2MeWindowHeader: React.FC = () => {
         </span>
       </div>
 
-      {/* Live Marquee Capsule */}
+      {/* Live Marquee Capsule (Titlebar reserved exclusively for Marquee) */}
       <div
         className="flex-1 h-full flex items-center justify-center px-3 min-w-0"
         data-tauri-drag-region

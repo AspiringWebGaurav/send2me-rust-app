@@ -89,10 +89,48 @@ function syncNotices(list: unknown, pulseOnReveal: boolean): Promise<void> {
   const nextSig = buildNoticesSignature(incomingList);
 
   return runPacketSync(
-    () => {
+    async () => {
+      const st = useUpdateStore.getState();
+      const canShowPacket = st.status === 'idle' && !st.isUpdating && !st.isChecking;
+      if (canShowPacket) {
+        // 1. 1-100% smooth packet download (3000ms)
+        const totalMs = 3000;
+        const startedAt = Date.now();
+        useUpdateStore.setState({ status: 'downloading', progress: 1, isSilentSync: false });
+        while (true) {
+          const elapsed = Date.now() - startedAt;
+          if (elapsed >= totalMs) break;
+          const pct = Math.min(99, Math.max(1, Math.floor((elapsed / totalMs) * 100)));
+          useUpdateStore.setState({ progress: pct });
+          await new Promise((r) => setTimeout(r, 30));
+        }
+        useUpdateStore.setState({ progress: 100 });
+        await new Promise((r) => setTimeout(r, 120));
+
+        // 2. WORKING (1000ms)
+        useUpdateStore.setState({ status: 'working', progress: 100, isSilentSync: false });
+        await new Promise((r) => setTimeout(r, 1000));
+
+        // 3. MARQUEE UPDATE / MARQUEE REMOVE (2000ms)
+        useUpdateStore.setState({
+          status: incomingList.length === 0 ? 'marquee_remove' : 'marquee_update',
+          progress: 100,
+          isSilentSync: false,
+        });
+        await new Promise((r) => setTimeout(r, 2000));
+
+        // 4. DISPATCHING (1500ms)
+        useUpdateStore.setState({ status: 'dispatching', progress: 100, isSilentSync: false });
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+
+      // 5. Apply to UI and return APP VERSION to idle
       useMarqueeNoticeStore
         .getState()
         .setNotices(incomingList, pulseOnReveal && incomingList.length > 0);
+      if (canShowPacket && useUpdateStore.getState().status === 'dispatching') {
+        useUpdateStore.setState({ status: 'idle', progress: 0, isSilentSync: false });
+      }
     },
     () => nextSig !== buildNoticesSignature(useMarqueeNoticeStore.getState().notices)
   );

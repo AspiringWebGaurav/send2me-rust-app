@@ -9,6 +9,7 @@ import {
 import { useHistoryStore } from '../stores/useHistoryStore';
 import { useNavigationStore } from '../stores/useNavigationStore';
 import { formatFileSize } from '../utils/formatters';
+import { ConfirmModal } from '../components/ConfirmModal';
 
 export const HistoryView: React.FC = () => {
   const records = useHistoryStore((s) => s.records);
@@ -59,7 +60,7 @@ export const HistoryView: React.FC = () => {
             ))}
           </div>
 
-          {records.length > 0 && !confirmClear && (
+          {records.length > 0 && (
             <button
               type="button"
               onClick={() => setConfirmClear(true)}
@@ -68,24 +69,6 @@ export const HistoryView: React.FC = () => {
               <Trash2 className="w-3 h-3" />
               <span>Clear</span>
             </button>
-          )}
-          {confirmClear && (
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                onClick={() => void handleClear()}
-                className="h-7 px-2.5 rounded bg-red-600 text-white text-[11px] font-mono-tabular font-bold cursor-pointer"
-              >
-                Confirm Clear
-              </button>
-              <button
-                type="button"
-                onClick={() => setConfirmClear(false)}
-                className="h-7 px-2 rounded border border-zinc-200 dark:border-zinc-700 text-[11px] font-mono-tabular cursor-pointer"
-              >
-                Cancel
-              </button>
-            </div>
           )}
         </div>
       </div>
@@ -158,6 +141,16 @@ export const HistoryView: React.FC = () => {
           })
         )}
       </div>
+
+      <ConfirmModal
+        isOpen={confirmClear}
+        onClose={() => setConfirmClear(false)}
+        onConfirm={handleClear}
+        tone="danger"
+        title="Clear Transfer History?"
+        description={`This will permanently remove all ${records.length} transfer log entries.`}
+        confirmLabel="Confirm Clear"
+      />
     </div>
   );
 };

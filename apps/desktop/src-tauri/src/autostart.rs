@@ -28,6 +28,20 @@ pub fn is_autostart_registered() -> bool {
 pub fn set_autostart_registered(enable: bool) -> Result<(), String> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
 
+    // Never register a dev/debug console binary in Windows Startup Run!
+    // Also clean up any stale dev target\debug or target\release entry if present.
+    if crate::ota::is_dev_runtime() {
+        if let Ok(existing_key) = hkcu.open_subkey_with_flags(RUN_SUBKEY, KEY_READ | KEY_SET_VALUE) {
+            if let Ok(existing_val) = existing_key.get_value::<String, _>(VALUE_NAME) {
+                let lower = existing_val.to_lowercase();
+                if lower.contains("\\target\\debug\\") || lower.contains("\\target\\release\\") {
+                    let _ = existing_key.delete_value(VALUE_NAME);
+                }
+            }
+        }
+        return Ok(());
+    }
+
     if enable {
         let exe_path = std::env::current_exe()
             .map_err(|e| format!("Failed to locate executable: {}", e))?;

@@ -19,6 +19,7 @@ interface TransferState {
 }
 
 let listenersDisposer: (() => void) | null = null;
+let listenersInitializing = false;
 
 export function disposeTransferListeners() {
   if (listenersDisposer) {
@@ -97,7 +98,8 @@ export const useTransferStore = create<TransferState>((set, get) => ({
     }
   },
   initListeners: async () => {
-    if (listenersDisposer) return;
+    if (listenersDisposer || listenersInitializing) return;
+    listenersInitializing = true;
 
     const sendOSNotification = async (title: string, body: string) => {
       const settings = useSettingsStore.getState().settings;
@@ -112,10 +114,15 @@ export const useTransferStore = create<TransferState>((set, get) => ({
       }
     };
 
-    const unlistenTransferRequest = await listen<Transfer>('transfer-request', (event) => {
-      set((state) => ({ pendingRequests: [...state.pendingRequests, event.payload] }));
-      sendOSNotification("Incoming Transfer Request", `Someone wants to send you: ${event.payload.fileName}`);
-    });
+    try {
+      const unlistenTransferRequest = await listen<Transfer>('transfer-request', (event) => {
+        set((state) => ({
+          pendingRequests: state.pendingRequests.some((r) => r.id === event.payload.id)
+            ? state.pendingRequests
+            : [...state.pendingRequests, event.payload],
+        }));
+        sendOSNotification("Incoming Transfer Request", `Someone wants to send you: ${event.payload.fileName}`);
+      });
 
     const unlistenCancelRequest = await listen<string>('cancel-transfer-request', (event) => {
       set((state) => ({ pendingRequests: state.pendingRequests.filter(req => req.id !== event.payload) }));
@@ -226,11 +233,14 @@ export const useTransferStore = create<TransferState>((set, get) => ({
       });
     });
 
-    listenersDisposer = () => {
-      unlistenTransferRequest();
-      unlistenCancelRequest();
-      unlistenProgress();
-      unlistenLocalProgress();
-    };
+      listenersDisposer = () => {
+        unlistenTransferRequest();
+        unlistenCancelRequest();
+        unlistenProgress();
+        unlistenLocalProgress();
+      };
+    } finally {
+      listenersInitializing = false;
+    }
   }
 }));

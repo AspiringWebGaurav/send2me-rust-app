@@ -118,26 +118,45 @@ export default function App() {
       invoke('cmd_notify_dom_ready').catch(() => {});
     });
 
-    // Silent boot check 2s after launch (never displays UP TO DATE)
+    const triggerUiUpdateCheck = () => {
+      if (useHardwareBanStore.getState().isBanned) return;
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+        return;
+      }
+      void useUpdateStore.getState().checkForUpdates(true);
+    };
+
+    // Silent boot check 1.2s after launch (never displays UP TO DATE)
     const bootUpdateTimer = window.setTimeout(() => {
-      void useUpdateStore.getState().checkForUpdates(false);
-    }, 2000);
+      triggerUiUpdateCheck();
+    }, 1200);
 
     // Periodic 20-minute background check
     const periodicTimer = window.setInterval(() => {
-      void useUpdateStore.getState().checkForUpdates(false);
+      triggerUiUpdateCheck();
     }, 20 * 60 * 1000);
 
+    let lastFocusCheck = Date.now();
     const handleOnline = () => {
       ensureDirectiveStreamConnected();
-      void useUpdateStore.getState().checkForUpdates(false);
+      triggerUiUpdateCheck();
     };
     const handleFocus = () => {
       ensureDirectiveStreamConnected();
+      const now = Date.now();
+      if (now - lastFocusCheck > 3000) {
+        lastFocusCheck = now;
+        triggerUiUpdateCheck();
+      }
     };
     const handleVisibilityChange = () => {
-      if (!document.hidden) {
+      if (document.visibilityState === 'visible') {
         ensureDirectiveStreamConnected();
+        const now = Date.now();
+        if (now - lastFocusCheck > 3000) {
+          lastFocusCheck = now;
+          triggerUiUpdateCheck();
+        }
       }
     };
     window.addEventListener('online', handleOnline);
@@ -149,7 +168,7 @@ export default function App() {
     let cancelled = false;
     listen('tray-check-updates', () => {
       invoke('show_main_window').catch(() => {});
-      void useUpdateStore.getState().checkForUpdates(true);
+      void useUpdateStore.getState().checkForUpdates(false);
     })
       .then((unsub) => {
         if (cancelled) unsub();
@@ -181,12 +200,17 @@ export default function App() {
     };
   }, []);
 
-  // Flow Auto-Navigation Watcher (Sender & Grabber: Transfer -> Active -> History)
+  // Centralized Flow Auto-Navigation Watcher (Transfer/Devices -> Active -> History)
   const hadActiveRef = useRef(false);
   const completedDuringRunRef = useRef(false);
   const autoNavTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
+    if (activeTab !== 'active' && autoNavTimerRef.current !== null) {
+      window.clearTimeout(autoNavTimerRef.current);
+      autoNavTimerRef.current = null;
+    }
+
     const live = activeTransfers.filter(isTransferActive);
     const hasCompleted = activeTransfers.some((t) => t.status === 'completed');
 
@@ -208,13 +232,22 @@ export default function App() {
       if (hasCompleted) completedDuringRunRef.current = true;
       hadActiveRef.current = false;
 
-      if (completedDuringRunRef.current && pendingRequests.length === 0) {
+      if (
+        activeTab === 'active' &&
+        completedDuringRunRef.current &&
+        pendingRequests.length === 0
+      ) {
         completedDuringRunRef.current = false;
         void fetchHistory();
         autoNavTimerRef.current = window.setTimeout(() => {
           autoNavTimerRef.current = null;
-          setActiveTab('history');
+          if (useNavigationStore.getState().activeTab === 'active') {
+            setActiveTab('history');
+          }
         }, 650);
+      } else if (completedDuringRunRef.current) {
+        completedDuringRunRef.current = false;
+        void fetchHistory();
       }
     }
   }, [activeTransfers, pendingRequests.length, activeTab, setActiveTab, fetchHistory]);
@@ -265,40 +298,46 @@ export default function App() {
           </main>
 
           {/* Compact Incoming File Prompt if Grabber is on another tab */}
-          {pendingRequests.length > 0 && activeTab !== 'transfer' && (
-            <div className="fixed bottom-3 right-3 z-50 w-72 border border-zinc-200 dark:border-zinc-700 rounded-md bg-white dark:bg-zinc-900 shadow-lg p-3 space-y-2 select-none">
-              <div className="flex items-center gap-1.5 text-[10px] font-mono-tabular font-bold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
-                <ArrowDownLeft className="w-3.5 h-3.5" />
-                <span>Incoming from {pendingRequests[0].targetDevice?.name || 'Peer'}</span>
+          {pendingRequests.length > 0 && activeTab !== 'transfer' && (() => {
+            const isSendingNow =
+              useNavigationStore.getState().isSendingInFlight ||
+              activeTransfers.some((t) => isTransferActive(t) && t.direction === 'outgoing');
+            return (
+              <div className="fixed bottom-3 right-3 z-50 w-72 border border-zinc-200 dark:border-zinc-700 rounded-md bg-white dark:bg-zinc-900 shadow-lg p-3 space-y-2 select-none">
+                <div className="flex items-center gap-1.5 text-[10px] font-mono-tabular font-bold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
+                  <ArrowDownLeft className="w-3.5 h-3.5" />
+                  <span>Incoming from {pendingRequests[0].targetDevice?.name || 'Peer'}</span>
+                </div>
+                <div className="text-[12.5px] font-semibold truncate">
+                  {pendingRequests[0].fileName}
+                </div>
+                <div className="text-[10.5px] font-mono-tabular text-zinc-500">
+                  {formatFileSize(pendingRequests[0].fileSize)}
+                </div>
+                <div className="flex items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={isSendingNow}
+                    onClick={() => void respondToRequest(pendingRequests[0].id, false)}
+                    className="flex-1 h-7 rounded border border-zinc-200 dark:border-zinc-700 text-[11px] font-medium cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    Decline
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isSendingNow}
+                    onClick={() => {
+                      void respondToRequest(pendingRequests[0].id, true);
+                    }}
+                    title={isSendingNow ? 'Disabled while sending' : undefined}
+                    className="flex-1 h-7 rounded bg-zinc-950 dark:bg-zinc-100 text-white dark:text-zinc-950 text-[11px] font-mono-tabular font-bold uppercase cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    Accept
+                  </button>
+                </div>
               </div>
-              <div className="text-[12.5px] font-semibold truncate">
-                {pendingRequests[0].fileName}
-              </div>
-              <div className="text-[10.5px] font-mono-tabular text-zinc-500">
-                {formatFileSize(pendingRequests[0].fileSize)}
-              </div>
-              <div className="flex items-center gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => void respondToRequest(pendingRequests[0].id, false)}
-                  className="flex-1 h-7 rounded border border-zinc-200 dark:border-zinc-700 text-[11px] font-medium cursor-pointer"
-                >
-                  Decline
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    void respondToRequest(pendingRequests[0].id, true).then(() =>
-                      setActiveTab('active')
-                    );
-                  }}
-                  className="flex-1 h-7 rounded bg-zinc-950 dark:bg-zinc-100 text-white dark:text-zinc-950 text-[11px] font-mono-tabular font-bold uppercase cursor-pointer"
-                >
-                  Accept
-                </button>
-              </div>
-            </div>
-          )}
+            );
+          })()}
 
           {/* Minimal Notifications Stack */}
           {notifications.length > 0 && (

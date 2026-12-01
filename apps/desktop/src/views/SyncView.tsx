@@ -105,7 +105,11 @@ export const SyncView: React.FC = () => {
       void fetchTransactions();
     } else if (subTab === 'queue') {
       void fetchQueue();
-      const id = window.setInterval(() => void fetchQueue(), 2000);
+      const id = window.setInterval(() => {
+        if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+          void fetchQueue();
+        }
+      }, 2000);
       return () => window.clearInterval(id);
     }
   }, [subTab]);

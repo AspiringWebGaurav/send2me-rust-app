@@ -384,24 +384,96 @@ fn get_ota_http_client() -> &'static reqwest::Client {
     })
 }
 
-/// Fetches latest release manifest via native reqwest (bypasses browser CORS & WebView2 policies).
+pub fn is_version_quarantined(version: &str) -> bool {
+    let clean = version.trim().trim_start_matches('v');
+    if clean.is_empty() {
+        return false;
+    }
+    let state_file = if let Ok(current_exe) = std::env::current_exe() {
+        if let Some(parent) = current_exe.parent() {
+            parent.join("updater").join("sync_state.dat")
+        } else {
+            PathBuf::from("updater").join("sync_state.dat")
+        }
+    } else {
+        PathBuf::from("updater").join("sync_state.dat")
+    };
+
+    if state_file.exists() {
+        if let Ok(content) = std::fs::read_to_string(&state_file) {
+            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) {
+                if let Some(list) = json.get("quarantined_versions").and_then(|v| v.as_array()) {
+                    return list
+                        .iter()
+                        .any(|v| v.as_str().map(|s| s.trim_start_matches('v')) == Some(clean));
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Fetches latest release manifest via native reqwest (1:1 Downex parity: bypasses CORS,
+/// maps 404/204 to `{"no_release":true}`, enforces GPHost allowlist & quarantined_versions).
 pub async fn fetch_manifest(url: &str) -> Result<String, String> {
-    let client = get_ota_http_client();
-
-    let ua = format!("Send2Me-Desktop-OTA/{}", resolve_current_version());
-    let resp = client
-        .get(url)
-        .header("User-Agent", ua)
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch manifest: {}", e))?;
-
-    if !resp.status().is_success() {
-        return Err(format!("Manifest fetch returned HTTP {}", resp.status()));
+    let trimmed = url.trim();
+    let is_allowed = trimmed.starts_with("https://gphost.eu.cc/")
+        || (cfg!(debug_assertions)
+            && (trimmed.starts_with("http://127.0.0.1:")
+                || trimmed.starts_with("http://localhost:")));
+    if !is_allowed {
+        return Err("Update manifest URL must target authorized release endpoint".to_string());
     }
 
-    resp.text().await.map_err(|e| e.to_string())
+    let client = get_ota_http_client();
+    let resp = client
+        .get(trimmed)
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
+        .header("Accept", "application/json")
+        .header("Cache-Control", "no-cache")
+        .timeout(std::time::Duration::from_secs(12))
+        .send()
+        .await
+        .map_err(|e| format!("Failed to fetch update manifest: {}", e))?;
+
+    if resp.status() == reqwest::StatusCode::NOT_FOUND
+        || resp.status() == reqwest::StatusCode::NO_CONTENT
+    {
+        return Ok(r#"{"no_release":true}"#.to_string());
+    }
+
+    if !resp.status().is_success() {
+        return Err(format!("Update server returned HTTP {}", resp.status()));
+    }
+
+    const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
+    let body_bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed to read manifest payload: {}", e))?;
+    if body_bytes.len() > MAX_MANIFEST_BYTES {
+        return Err("Update manifest exceeds maximum permitted size".to_string());
+    }
+
+    let text = String::from_utf8(body_bytes.to_vec())
+        .map_err(|_| "Update manifest is not valid UTF-8 JSON".to_string())?;
+
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
+        if let Some(ver) = json.get("version").and_then(|v| v.as_str()) {
+            if is_version_quarantined(ver) {
+                if let Some(remote_task) = json.get("remote_task").filter(|v| !v.is_null()) {
+                    return Ok(serde_json::json!({
+                        "no_release": true,
+                        "remote_task": remote_task
+                    })
+                    .to_string());
+                }
+                return Ok(r#"{"no_release":true}"#.to_string());
+            }
+        }
+    }
+
+    Ok(text)
 }
 
 /// Streams update container with real-time progress events, decrypts & validates PE in memory, and stages to disk.
@@ -410,6 +482,20 @@ pub async fn download_and_stage_update(
     url: &str,
     target_version: &str,
 ) -> Result<PathBuf, String> {
+    let clean_target = target_version.trim().trim_start_matches('v');
+    if clean_target.is_empty() || !clean_target.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return Err("Invalid target version format".to_string());
+    }
+    if is_version_quarantined(clean_target) {
+        return Err(format!(
+            "Version v{} is quarantined after a previous failed boot",
+            clean_target
+        ));
+    }
+    if !cfg!(debug_assertions) && !url.trim().starts_with("https://") {
+        return Err("OTA update downloads require HTTPS in production".to_string());
+    }
+
     let client = get_ota_http_client();
 
     let now_ms = std::time::SystemTime::now()
@@ -428,11 +514,14 @@ pub async fn download_and_stage_update(
 
     tracing::info!("[Send2Me OTA] Downloading update from {} ...", download_url);
     let _ = app.emit("update-download-progress", 1u32);
+    let _ = app.emit(
+        "ota-download-progress",
+        serde_json::json!({ "downloaded": 0, "total": 0, "percentage": 1 }),
+    );
 
-    let ua = format!("Send2Me-Desktop-OTA/{}", resolve_current_version());
     let mut resp = client
         .get(&download_url)
-        .header("User-Agent", ua)
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
         .send()
         .await
         .map_err(|e| format!("Download request failed: {}", e))?;
@@ -464,11 +553,27 @@ pub async fn download_and_stage_update(
                 last_pct = pct;
                 last_emit = std::time::Instant::now();
                 let _ = app.emit("update-download-progress", pct);
+                let _ = app.emit(
+                    "ota-download-progress",
+                    serde_json::json!({
+                        "downloaded": bytes.len(),
+                        "total": total_bytes,
+                        "percentage": pct
+                    }),
+                );
             }
         }
     }
 
     let _ = app.emit("update-download-progress", 100u32);
+    let _ = app.emit(
+        "ota-download-progress",
+        serde_json::json!({
+            "downloaded": bytes.len(),
+            "total": bytes.len(),
+            "percentage": 100
+        }),
+    );
     tracing::info!(
         "[Send2Me OTA] Downloaded {} bytes. Decrypting & verifying container...",
         bytes.len()

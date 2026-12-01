@@ -465,4 +465,42 @@ mod tests {
         lift_local_hardware_ban();
         assert!(!check_is_hardware_banned(), "expected machine active after lift");
     }
+
+    #[test]
+    fn test_hardware_ban_tamper_and_stress() {
+        let base_hwid = derive_silicon_hardware_id();
+        assert!(base_hwid.starts_with("S2M-"));
+        assert_eq!(base_hwid.len(), 23);
+
+        // 100x determinism stress check
+        for _ in 0..100 {
+            assert_eq!(derive_silicon_hardware_id(), base_hwid);
+        }
+
+        // Enforce ban, then simulate uninstall/wipe by deleting $INSTDIR and LocalAppData markers
+        enforce_local_hardware_ban("Adversarial tamper test");
+        if let Some(p) = get_install_ban_file_path() {
+            let _ = std::fs::remove_file(p);
+        }
+        if let Some(p) = get_appdata_ban_file_path() {
+            let _ = std::fs::remove_file(p);
+        }
+        assert!(
+            check_is_hardware_banned(),
+            "ban must persist via ProgramData even if install_dir and LocalAppData are wiped"
+        );
+        assert_eq!(
+            get_hardware_ban_reason().as_deref(),
+            Some("Adversarial tamper test")
+        );
+
+        // 20x rapid enforce -> check -> lift stress cycles
+        for i in 0..20 {
+            let reason = format!("Stress cycle {}", i);
+            enforce_local_hardware_ban(&reason);
+            assert!(check_is_hardware_banned());
+            lift_local_hardware_ban();
+            assert!(!check_is_hardware_banned());
+        }
+    }
 }

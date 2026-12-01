@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Activity,
   ArrowLeftRight,
@@ -40,7 +40,8 @@ export const Send2MeSidebar: React.FC<Send2MeSidebarProps> = ({
   const currentVersion = useUpdateStore((s) => s.currentVersion);
   const status = useUpdateStore((s) => s.status);
   const progress = useUpdateStore((s) => s.progress);
-  const isChecking = useUpdateStore((s) => s.isChecking);
+  const isManualCheck = useUpdateStore((s) => s.isManualCheck);
+  const isSilentSync = useUpdateStore((s) => s.isSilentSync);
   const checkForUpdates = useUpdateStore((s) => s.checkForUpdates);
 
   const [collapsed, setCollapsed] = useState<boolean>(() => {
@@ -89,6 +90,12 @@ export const Send2MeSidebar: React.FC<Send2MeSidebarProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isBanned]);
 
+  const wasManualClickRef = useRef(false);
+  const [showResultStage, setShowResultStage] = useState(false);
+  const resultTimerRef = useRef<number | null>(null);
+  const isManualAction = Boolean(isManualCheck || wasManualClickRef.current);
+  const isChecking = status === 'checking' && !isSilentSync && isManualAction;
+
   const [themePulse, setThemePulse] = useState<'sun' | 'moon' | null>(null);
 
   const handleToggleTheme = () => {
@@ -97,32 +104,81 @@ export const Send2MeSidebar: React.FC<Send2MeSidebarProps> = ({
     onToggleDarkMode();
   };
 
+  useEffect(() => {
+    if (isChecking) {
+      if (resultTimerRef.current !== null) {
+        window.clearTimeout(resultTimerRef.current);
+        resultTimerRef.current = null;
+      }
+      setShowResultStage(false);
+      return;
+    }
+
+    const isManual = Boolean(isManualCheck || wasManualClickRef.current);
+    if (status === 'up-to-date' && isManual) {
+      setShowResultStage(true);
+      if (resultTimerRef.current !== null) {
+        window.clearTimeout(resultTimerRef.current);
+      }
+      resultTimerRef.current = window.setTimeout(() => {
+        setShowResultStage(false);
+        wasManualClickRef.current = false;
+        resultTimerRef.current = null;
+      }, 4200);
+    } else if (status === 'error' && isManual) {
+      setShowResultStage(true);
+      if (resultTimerRef.current !== null) {
+        window.clearTimeout(resultTimerRef.current);
+      }
+      resultTimerRef.current = window.setTimeout(() => {
+        setShowResultStage(false);
+        wasManualClickRef.current = false;
+        resultTimerRef.current = null;
+      }, 4800);
+    }
+  }, [status, isManualCheck, isChecking]);
+
+  useEffect(() => {
+    return () => {
+      if (resultTimerRef.current !== null) {
+        window.clearTimeout(resultTimerRef.current);
+      }
+    };
+  }, []);
+
   const cleanVer = (currentVersion || '0.0.1').replace(/^v+/i, '');
   const pct = Math.min(100, Math.max(1, Math.round(progress || 0)));
 
   const otaStageText = (() => {
+    if (isSilentSync) return '';
     switch (status) {
       case 'checking':
-        return 'CHECKING';
+        return isManualAction ? 'CHECKING' : '';
       case 'available':
         return 'UPDATE AVAILABLE';
-      case 'up_to_date':
-        return 'UP TO DATE';
+      case 'up-to-date':
+        return showResultStage ? 'UP TO DATE' : '';
       case 'error':
-        return 'FAILED';
+        return showResultStage ? 'FAILED' : '';
       case 'downloading':
-        return `DOWNLOADING (${pct}%)`;
+        return `${pct}%`;
       case 'verifying':
         return 'VERIFYING';
-      case 'queued':
-      case 'waiting_timer':
-        return 'QUEUED';
       case 'patching':
         return 'PATCHING';
       case 'working':
         return 'WORKING';
+      case 'marquee_update':
+        return 'MARQUEE UPDATE';
+      case 'marquee_remove':
+        return 'MARQUEE REMOVE';
+      case 'dispatching':
+        return 'DISPATCHING';
       case 'restarting':
         return 'RESTARTING';
+      case 'queued':
+      case 'waiting_timer':
+        return 'QUEUED';
       default:
         return '';
     }
@@ -136,8 +192,12 @@ export const Send2MeSidebar: React.FC<Send2MeSidebarProps> = ({
           : 'text-zinc-600 font-semibold animate-pulse';
       case 'error':
         return darkMode ? 'text-rose-400 font-semibold' : 'text-rose-600 font-semibold';
-      case 'queued':
+      case 'available':
+        return darkMode
+          ? 'text-emerald-400 font-semibold animate-pulse'
+          : 'text-emerald-600 font-semibold animate-pulse';
       case 'waiting_timer':
+      case 'queued':
         return darkMode ? 'text-amber-400 font-semibold' : 'text-amber-600 font-semibold';
       case 'verifying':
         return darkMode
@@ -151,6 +211,18 @@ export const Send2MeSidebar: React.FC<Send2MeSidebarProps> = ({
         return darkMode
           ? 'text-sky-400 font-semibold animate-pulse'
           : 'text-sky-600 font-semibold animate-pulse';
+      case 'marquee_update':
+        return darkMode
+          ? 'text-emerald-400 font-semibold animate-pulse'
+          : 'text-emerald-600 font-semibold animate-pulse';
+      case 'marquee_remove':
+        return darkMode
+          ? 'text-amber-400 font-semibold animate-pulse'
+          : 'text-amber-600 font-semibold animate-pulse';
+      case 'dispatching':
+        return darkMode
+          ? 'text-indigo-400 font-semibold animate-pulse'
+          : 'text-indigo-600 font-semibold animate-pulse';
       case 'restarting':
         return darkMode
           ? 'text-purple-400 font-semibold animate-pulse'
@@ -160,15 +232,114 @@ export const Send2MeSidebar: React.FC<Send2MeSidebarProps> = ({
     }
   })();
 
-  const dlBarWidth =
-    status === 'downloading'
+  const activeDlPct =
+    !isSilentSync && status === 'downloading'
       ? pct
-      : status === 'verifying' ||
-        status === 'patching' ||
-        status === 'working' ||
-        status === 'restarting'
+      : !isSilentSync &&
+        (status === 'verifying' ||
+          status === 'patching' ||
+          status === 'working' ||
+          status === 'marquee_update' ||
+          status === 'marquee_remove' ||
+          status === 'dispatching' ||
+          status === 'restarting')
       ? 100
       : 0;
+
+  const [displayedStage, setDisplayedStage] = useState(otaStageText);
+  const [displayedTone, setDisplayedTone] = useState(otaStageTone);
+  const [stageVisible, setStageVisible] = useState(Boolean(otaStageText));
+  const [dlBarWidth, setDlBarWidth] = useState(activeDlPct);
+  const hideTimerRef = useRef<number | null>(null);
+  const versionRowRef = useRef<HTMLDivElement>(null);
+  const versionBadgeRef = useRef<HTMLSpanElement>(null);
+  const [versionSlidePx, setVersionSlidePx] = useState<number>(112);
+
+  useLayoutEffect(() => {
+    const measure = () => {
+      const rowEl = versionRowRef.current;
+      const badgeEl = versionBadgeRef.current;
+      if (!rowEl || !badgeEl) return;
+      // 12px left padding + 12px right padding = 24px horizontal inset (px-3)
+      const rowInnerWidth = Math.max(0, rowEl.clientWidth - 24);
+      const badgeWidth = badgeEl.offsetWidth;
+      if (rowInnerWidth > 0 && badgeWidth > 0) {
+        setVersionSlidePx(Math.max(0, Math.round(rowInnerWidth - badgeWidth)));
+      }
+    };
+
+    measure();
+    if (typeof ResizeObserver === 'undefined' || !versionRowRef.current) return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(versionRowRef.current);
+    if (versionBadgeRef.current) ro.observe(versionBadgeRef.current);
+    return () => ro.disconnect();
+  }, [cleanVer, effectiveCollapsed]);
+
+  useEffect(() => {
+    setDlBarWidth(activeDlPct);
+  }, [activeDlPct]);
+
+  useEffect(() => {
+    if (hideTimerRef.current !== null) {
+      window.clearTimeout(hideTimerRef.current);
+      hideTimerRef.current = null;
+    }
+
+    if (otaStageText) {
+      setDisplayedStage(otaStageText);
+      setDisplayedTone(otaStageTone);
+      setStageVisible(true);
+      return;
+    }
+
+    setStageVisible(false);
+    hideTimerRef.current = window.setTimeout(() => {
+      setDisplayedStage('');
+      hideTimerRef.current = null;
+    }, 120);
+
+    return () => {
+      if (hideTimerRef.current !== null) {
+        window.clearTimeout(hideTimerRef.current);
+        hideTimerRef.current = null;
+      }
+    };
+  }, [otaStageText, otaStageTone]);
+
+  const rowWashClass = !otaStageText
+    ? 'opacity-0'
+    : status === 'error'
+    ? `opacity-100 ${darkMode ? 'bg-rose-500/[0.07]' : 'bg-rose-500/[0.06]'}`
+    : status === 'waiting_timer' || status === 'queued'
+    ? `opacity-100 ${darkMode ? 'bg-amber-500/[0.07]' : 'bg-amber-500/[0.06]'}`
+    : status === 'verifying'
+    ? `opacity-100 ${darkMode ? 'bg-indigo-500/[0.08]' : 'bg-indigo-500/[0.06]'}`
+    : status === 'patching'
+    ? `opacity-100 ${darkMode ? 'bg-violet-500/[0.08]' : 'bg-violet-500/[0.06]'}`
+    : status === 'working'
+    ? `opacity-100 ${darkMode ? 'bg-sky-500/[0.08]' : 'bg-sky-500/[0.06]'}`
+    : status === 'marquee_remove'
+    ? `opacity-100 ${darkMode ? 'bg-amber-500/[0.07]' : 'bg-amber-500/[0.06]'}`
+    : status === 'dispatching'
+    ? `opacity-100 ${darkMode ? 'bg-indigo-500/[0.08]' : 'bg-indigo-500/[0.06]'}`
+    : status === 'restarting'
+    ? `opacity-100 ${darkMode ? 'bg-purple-500/[0.08]' : 'bg-purple-500/[0.06]'}`
+    : status === 'checking'
+    ? `opacity-100 ${darkMode ? 'bg-zinc-800/35' : 'bg-zinc-200/40'}`
+    : `opacity-100 ${darkMode ? 'bg-emerald-500/[0.08]' : 'bg-emerald-500/[0.06]'}`;
+
+  const showShimmer = isChecking && stageVisible;
+  const showDlBar =
+    !isSilentSync &&
+    (status === 'downloading' ||
+      status === 'verifying' ||
+      status === 'patching' ||
+      status === 'working' ||
+      status === 'marquee_update' ||
+      status === 'marquee_remove' ||
+      status === 'dispatching' ||
+      status === 'restarting');
 
   const navItems: Array<{
     id: AppNavTab;
@@ -201,7 +372,7 @@ export const Send2MeSidebar: React.FC<Send2MeSidebarProps> = ({
         toggleCollapse();
       }}
       className={`h-full border-r flex flex-col justify-between select-none shrink-0 relative z-20 transition-[width,background-color,border-color] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
-        effectiveCollapsed ? 'w-[64px]' : 'w-[202px]'
+        effectiveCollapsed ? 'w-[54px]' : 'w-[168px]'
       } ${
         darkMode
           ? 'bg-[#09090b] border-zinc-800/80'
@@ -237,7 +408,7 @@ export const Send2MeSidebar: React.FC<Send2MeSidebarProps> = ({
       {/* Primary Navigation */}
       <nav
         className={`flex-1 flex flex-col pt-3 overflow-x-hidden transition-[padding] duration-300 ${
-          effectiveCollapsed ? 'px-3 space-y-1' : 'px-2.5 space-y-0.5'
+          effectiveCollapsed ? 'px-2 space-y-1' : 'px-2 space-y-0.5'
         } ${isBanned ? 'opacity-35 pointer-events-none select-none' : ''}`}
       >
         {navItems.map((item) => {
@@ -252,7 +423,7 @@ export const Send2MeSidebar: React.FC<Send2MeSidebarProps> = ({
               title={effectiveCollapsed ? item.label : undefined}
               className={`group flex items-center text-[12px] font-mono-tabular transition-all duration-150 overflow-hidden cursor-pointer ${
                 effectiveCollapsed
-                  ? 'w-[40px] h-[36px] pl-[12px] pr-0 rounded-md justify-start'
+                  ? 'w-[38px] h-[34px] pl-[11px] pr-0 rounded-md justify-start'
                   : 'w-full h-[32px] px-2.5 rounded-md justify-between'
               } ${
                 isActive
@@ -299,67 +470,198 @@ export const Send2MeSidebar: React.FC<Send2MeSidebarProps> = ({
         })}
       </nav>
 
-      {/* Bottom Version Stamp + Check Updates + Dark Mode Toggle (1:1 Downex) */}
-      <div className={isBanned ? 'opacity-40 pointer-events-none select-none' : ''}>
-        <div
-          className={`transition-[padding] duration-300 ${
-            effectiveCollapsed ? 'px-3 pb-2' : 'px-2.5 pb-2'
-          }`}
-        >
+      {/* Bottom Version Stamp + Check Updates + Dark Mode Toggle (1:1 ScheduleMe Symmetric) */}
+      <div className={`shrink-0 select-none overflow-hidden ${isBanned ? 'opacity-40 pointer-events-none select-none' : ''}`}>
+        <div className="relative h-[28px] overflow-hidden">
+          {/* Expanded Version Row */}
           <div
-            title={
-              effectiveCollapsed
-                ? otaStageText || `App Version v${cleanVer}`
-                : undefined
-            }
-            className={`relative overflow-hidden rounded-md select-none transition-[height,padding,border-radius] duration-300 ${
-              effectiveCollapsed
-                ? 'w-[40px] h-[26px] flex items-center justify-center border border-zinc-200/80 dark:border-zinc-800/80'
-                : 'w-full h-[38px] px-2.5 flex flex-col justify-center'
+            ref={versionRowRef}
+            data-testid="sidebar-version"
+            data-sidebar-interactive="true"
+            aria-label={`App version ${cleanVer}`}
+            className={`group absolute inset-0 h-[28px] overflow-hidden px-3 py-1.5 flex items-center justify-between gap-1.5 font-mono-tabular text-[10px] uppercase tracking-wider select-none text-zinc-500 cursor-default transition-opacity duration-200 ${
+              effectiveCollapsed ? 'opacity-0 pointer-events-none' : 'opacity-100'
             }`}
           >
-            {/* Bottom OTA Progress Track */}
+            {/* Full-Bleed Dynamic Stage Background Wash */}
             <div
               aria-hidden="true"
-              className={`absolute inset-x-0 bottom-0 h-[2px] overflow-hidden pointer-events-none transition-opacity duration-200 ${
-                dlBarWidth > 0 ? 'opacity-100' : 'opacity-0'
-              } ${darkMode ? 'bg-zinc-800/80' : 'bg-zinc-200/80'}`}
+              className={`absolute inset-0 pointer-events-none transition-opacity duration-300 ease-out will-change-opacity ${rowWashClass}`}
+            />
+
+            {/* Full-Bleed Ambient Shimmer Sweep during Checking */}
+            {showShimmer && (
+              <div
+                aria-hidden="true"
+                className="absolute inset-0 pointer-events-none overflow-hidden"
+              >
+                <div
+                  className={`h-full w-2/3 animate-shimmer-sweep ${
+                    darkMode
+                      ? 'bg-gradient-to-r from-transparent via-zinc-300/12 to-transparent'
+                      : 'bg-gradient-to-r from-transparent via-zinc-900/[0.08] to-transparent'
+                  }`}
+                />
+              </div>
+            )}
+
+            {/* Hairline Bottom Progress Bar with GPU Composited Transform */}
+            <div
+              aria-hidden="true"
+              className={`ota-progress-track ${showDlBar ? 'opacity-100' : 'opacity-0'} ${
+                darkMode ? 'bg-zinc-800/80' : 'bg-zinc-200/80'
+              }`}
             >
               <div
-                className="h-full w-full origin-left transition-transform duration-200 ease-out bg-gradient-to-r from-emerald-600 via-emerald-500 to-teal-400"
+                className={`ota-progress-fill ${
+                  status === 'downloading' ? 'ota-progress-active' : ''
+                } bg-gradient-to-r ${
+                  darkMode
+                    ? 'from-emerald-500 via-emerald-400 to-teal-300'
+                    : 'from-emerald-600 via-emerald-500 to-teal-400'
+                }`}
                 style={{
                   transform: `scaleX(${Math.min(100, Math.max(0, dlBarWidth)) / 100})`,
                 }}
               />
             </div>
 
-            {effectiveCollapsed ? (
-              <span className="font-mono text-[9.5px] font-bold tracking-tight text-zinc-700 dark:text-zinc-300 leading-none">
-                {status === 'downloading'
-                  ? `${pct}%`
-                  : otaStageText === 'UP TO DATE'
-                  ? 'OK'
-                  : `v${cleanVer}`}
-              </span>
-            ) : (
-              <div className="flex flex-col justify-center gap-0.5 min-w-0">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[10px] font-mono-tabular uppercase tracking-wider font-semibold text-zinc-500 dark:text-zinc-400 leading-none">
+            {(() => {
+              const isStageActive = Boolean(stageVisible && displayedStage);
+              return (
+                <>
+                  {/* Left Slot: APP VERSION label glides out quickly before vX.Y.Z arrives */}
+                  <span
+                    data-testid="sidebar-version-label"
+                    className={`absolute left-3 inset-y-0 z-10 flex items-center whitespace-nowrap leading-none pointer-events-none transition-[opacity,transform] ${
+                      isStageActive
+                        ? 'opacity-0 -translate-x-2 duration-[120ms] ease-in delay-0'
+                        : 'opacity-100 translate-x-0 duration-[180ms] ease-out delay-[140ms]'
+                    }`}
+                  >
                     APP VERSION
                   </span>
-                  <span className="font-mono text-[10.5px] font-bold tracking-tight text-zinc-800 dark:text-zinc-200 leading-none">
+
+                  {/* Single vX.Y.Z badge: enters left immediately on active stage; waits for stage fadeout before returning right */}
+                  <span
+                    ref={versionBadgeRef}
+                    data-testid="sidebar-version-badge"
+                    style={{
+                      transform: isStageActive
+                        ? `translate3d(${-versionSlidePx}px, 0, 0)`
+                        : 'translate3d(0, 0, 0)',
+                      transition: isStageActive
+                        ? 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1) 0ms, color 180ms ease'
+                        : 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1) 110ms, color 180ms ease',
+                    }}
+                    className={`absolute right-3 inset-y-0 z-10 flex items-center text-[10px] uppercase tracking-wider leading-none font-mono-tabular whitespace-nowrap will-change-transform ${
+                      isStageActive
+                        ? darkMode
+                          ? 'font-medium text-zinc-400'
+                          : 'font-medium text-zinc-600'
+                        : 'text-zinc-500'
+                    }`}
+                  >
                     v{cleanVer}
                   </span>
-                </div>
-                {otaStageText && (
-                  <span
-                    className={`text-[9.5px] font-mono-tabular uppercase tracking-wider leading-none truncate ${otaStageTone}`}
-                  >
-                    {otaStageText}
-                  </span>
-                )}
+
+                  {/* Right Stage Slot: fades in AFTER vX.Y.Z has slid left; fades out completely BEFORE vX.Y.Z returns */}
+                  {displayedStage ? (
+                    <span
+                      data-testid="sidebar-version-stage"
+                      className={`absolute right-3 inset-y-0 z-10 inline-flex items-center max-w-[104px] truncate text-[9.5px] uppercase font-mono-tabular tracking-wider leading-none whitespace-nowrap transition-[opacity,transform] ${displayedTone} ${
+                        isStageActive
+                          ? 'opacity-100 translate-x-0 duration-[140ms] ease-out delay-[120ms]'
+                          : 'opacity-0 translate-x-1.5 duration-[100ms] ease-in delay-0 pointer-events-none'
+                      }`}
+                    >
+                      <span className="inline-block font-semibold leading-none truncate">
+                        {displayedStage}
+                      </span>
+                    </span>
+                  ) : null}
+                </>
+              );
+            })()}
+          </div>
+
+          {/* Collapsed Version Pill */}
+          <div
+            className={`absolute inset-0 pb-1.5 flex justify-center items-center transition-opacity duration-200 ${
+              effectiveCollapsed ? 'opacity-100' : 'opacity-0 pointer-events-none'
+            }`}
+          >
+            <div
+              data-sidebar-interactive="true"
+              title={
+                isChecking
+                  ? 'Checking for updates...'
+                  : otaStageText
+                  ? `Update: ${otaStageText}`
+                  : `Send2Me v${cleanVer}`
+              }
+              aria-label={`Send2Me v${cleanVer}`}
+              className="group relative w-[42px] h-[22px] mx-auto flex items-center justify-center rounded-md bg-zinc-100 dark:bg-zinc-800/80 border border-zinc-200/90 dark:border-zinc-700/70 shadow-2xs select-none cursor-default overflow-hidden"
+            >
+              {/* Hairline Progress in Collapsed Mode */}
+              <div
+                aria-hidden="true"
+                className={`ota-progress-track ${showDlBar ? 'opacity-100' : 'opacity-0'} ${
+                  darkMode ? 'bg-zinc-800/80' : 'bg-zinc-200/80'
+                }`}
+              >
+                <div
+                  className={`ota-progress-fill ${
+                    status === 'downloading' ? 'ota-progress-active' : ''
+                  } bg-gradient-to-r ${
+                    darkMode
+                      ? 'from-emerald-500 via-emerald-400 to-teal-300'
+                      : 'from-emerald-600 via-emerald-500 to-teal-400'
+                  }`}
+                  style={{
+                    transform: `scaleX(${Math.min(100, Math.max(0, dlBarWidth)) / 100})`,
+                  }}
+                />
               </div>
-            )}
+
+              {/* Shimmer Sweep Effect during Checking in Collapsed Mode */}
+              {showShimmer && (
+                <div
+                  aria-hidden="true"
+                  className="absolute inset-0 pointer-events-none overflow-hidden rounded-md"
+                >
+                  <div
+                    className={`h-full w-2/3 animate-shimmer-sweep ${
+                      darkMode
+                        ? 'bg-gradient-to-r from-transparent via-zinc-300/15 to-transparent'
+                        : 'bg-gradient-to-r from-transparent via-zinc-900/[0.08] to-transparent'
+                    }`}
+                  />
+                </div>
+              )}
+
+              {isChecking ? (
+                <span className="font-mono text-[10px] font-bold tracking-tight text-zinc-600 dark:text-zinc-300 leading-none select-none animate-pulse">
+                  v{cleanVer}
+                </span>
+              ) : status === 'available' ? (
+                <span className="text-[9px] font-mono font-bold text-emerald-600 dark:text-emerald-400 leading-none animate-pulse">
+                  NEW
+                </span>
+              ) : status === 'downloading' ? (
+                <span className="font-mono text-[9.5px] font-bold text-emerald-600 dark:text-emerald-400 animate-pulse leading-none">
+                  {pct}%
+                </span>
+              ) : status === 'patching' || status === 'working' || status === 'restarting' ? (
+                <span className="text-[9px] font-mono font-bold text-emerald-600 dark:text-emerald-400 leading-none">
+                  UPD
+                </span>
+              ) : (
+                <span className="font-mono text-[10px] font-bold tracking-tight text-zinc-700 dark:text-zinc-300 leading-none select-none">
+                  v{cleanVer}
+                </span>
+              )}
+            </div>
           </div>
         </div>
 
@@ -368,21 +670,22 @@ export const Send2MeSidebar: React.FC<Send2MeSidebarProps> = ({
           data-sidebar-interactive="true"
           className={`border-t transition-[padding] duration-300 ${
             darkMode ? 'border-zinc-800/80' : 'border-zinc-200'
-          } ${effectiveCollapsed ? 'px-3 py-2 space-y-1' : 'p-2.5 space-y-0.5'}`}
+          } ${effectiveCollapsed ? 'px-2 py-2 space-y-1' : 'p-2 space-y-0.5'}`}
         >
           <button
             type="button"
             disabled={isBanned || isChecking}
             onClick={() => {
               if (!isBanned && !isChecking) {
-                void checkForUpdates(true);
+                wasManualClickRef.current = true;
+                void checkForUpdates(false);
               }
             }}
             title={effectiveCollapsed ? 'Check updates' : undefined}
             className={`flex items-center justify-start text-[11px] font-mono-tabular text-left overflow-hidden transition-all duration-150 cursor-pointer ${
               effectiveCollapsed
-                ? 'w-[40px] h-[36px] pl-[12px] pr-0 rounded-md'
-                : 'w-full h-[30px] pl-2.5 pr-2.5 rounded-md'
+                ? 'w-[38px] h-[34px] pl-[11px] pr-0 rounded-md'
+                : 'w-full h-[30px] pl-2.5 pr-2 rounded-md'
             } ${
               isChecking
                 ? darkMode
@@ -416,8 +719,8 @@ export const Send2MeSidebar: React.FC<Send2MeSidebarProps> = ({
             title={effectiveCollapsed ? (darkMode ? 'Light mode' : 'Dark mode') : undefined}
             className={`flex items-center justify-start text-[11px] font-mono-tabular text-left overflow-hidden transition-all duration-150 cursor-pointer ${
               effectiveCollapsed
-                ? 'w-[40px] h-[36px] pl-[12px] pr-0 rounded-md'
-                : 'w-full h-[30px] pl-2.5 pr-2.5 rounded-md'
+                ? 'w-[38px] h-[34px] pl-[11px] pr-0 rounded-md'
+                : 'w-full h-[30px] pl-2.5 pr-2 rounded-md'
             } ${
               themePulse === 'moon'
                 ? 'ring-1 ring-indigo-500/40'

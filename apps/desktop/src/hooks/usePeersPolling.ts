@@ -20,8 +20,19 @@ export function usePeersPolling(intervalMs: number = 3000): {
 
   useEffect(() => {
     refresh();
-    const id = setInterval(refresh, intervalMs);
-    return () => clearInterval(id);
+    const id = setInterval(() => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        refresh();
+      }
+    }, intervalMs);
+    const onVis = () => {
+      if (document.visibilityState === "visible") refresh();
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener("visibilitychange", onVis);
+    };
   }, [intervalMs]);
 
   return { peers, refresh };

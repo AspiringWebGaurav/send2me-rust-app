@@ -9,10 +9,16 @@ export type AppNavTab =
   | 'drive'
   | 'settings';
 
+export type TransferMode = 'send' | 'receive';
+
 interface NavigationState {
   activeTab: AppNavTab;
   settingsSubTab: 'general' | 'sync' | 'about' | null;
+  transferMode: TransferMode;
+  isSendingInFlight: boolean;
   setActiveTab: (tab: AppNavTab) => void;
+  setTransferMode: (mode: TransferMode) => void;
+  setIsSendingInFlight: (sending: boolean) => void;
   openSettingsTab: (subTab: 'general' | 'sync' | 'about') => void;
   clearSettingsSubTab: () => void;
 }
@@ -20,7 +26,11 @@ interface NavigationState {
 export const useNavigationStore = create<NavigationState>((set) => ({
   activeTab: 'transfer',
   settingsSubTab: null,
+  transferMode: 'send',
+  isSendingInFlight: false,
   setActiveTab: (tab) => set({ activeTab: tab }),
+  setTransferMode: (mode) => set({ transferMode: mode }),
+  setIsSendingInFlight: (sending) => set({ isSendingInFlight: sending }),
   openSettingsTab: (subTab) => set({ activeTab: 'settings', settingsSubTab: subTab }),
   clearSettingsSubTab: () => set({ settingsSubTab: null }),
 }));

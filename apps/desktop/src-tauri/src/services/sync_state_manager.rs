@@ -31,6 +31,11 @@ struct PendingEvent {
 
 // Global sender
 static EVENT_SENDER: std::sync::OnceLock<mpsc::Sender<FileEvent>> = std::sync::OnceLock::new();
+static LOCKED_RETRY_COUNTS: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, u8>>> = std::sync::OnceLock::new();
+
+fn locked_retry_map() -> &'static std::sync::Mutex<HashMap<PathBuf, u8>> {
+    LOCKED_RETRY_COUNTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
 
 pub fn get_event_sender() -> Option<mpsc::Sender<FileEvent>> {
     EVENT_SENDER.get().cloned()
@@ -58,14 +63,22 @@ pub fn start_sync_state_manager(db: Arc<ManifestDb>, app_handle: AppHandle) {
 
             tokio::select! {
                 Some(event) = rx.recv() => {
-                    let key = match &event {
-                        FileEvent::LocalChange { absolute_path, .. } => absolute_path.to_string_lossy().into_owned(),
+                    let (key, is_delete_ev) = match &event {
+                        FileEvent::LocalChange { absolute_path, event_type, .. } => {
+                            (absolute_path.to_string_lossy().into_owned(), event_type == "deleted")
+                        }
                     };
-                    // Debounce: update the last_updated time
-                    pending_events.insert(key, PendingEvent {
-                        event,
-                        last_updated: Instant::now(),
-                    });
+                    if is_delete_ev {
+                        // Bypass 2s debounce on Delete so in-flight transfers abort & sync Delete immediately
+                        pending_events.remove(&key);
+                        manager.process_event(event).await;
+                    } else {
+                        // Debounce Create/Modify/Rename: update the last_updated time
+                        pending_events.insert(key, PendingEvent {
+                            event,
+                            last_updated: Instant::now(),
+                        });
+                    }
                 }
                 _ = debounce_fut => {
                     // Check for events that have been quiet for > 2 seconds (Windows Copy Completion)
@@ -149,10 +162,37 @@ impl SyncStateManager {
                         if metadata.is_dir() {
                             return;
                         }
-                        // Check if file is still locked by OS (e.g. still copying). If it fails to open, abort and let watcher retry.
+                        // Check if file is still locked by OS (e.g. still copying). Schedule bounded event-driven re-check.
                         if let Err(e) = std::fs::File::open(&absolute_path) {
-                            warn!("File {} is locked or inaccessible (possibly still copying): {}. Will retry on next event.", absolute_path.display(), e);
+                            let attempt = {
+                                let mut map = locked_retry_map().lock().unwrap_or_else(|e| e.into_inner());
+                                let c = map.entry(absolute_path.clone()).or_insert(0);
+                                *c += 1;
+                                *c
+                            };
+                            if attempt <= 5 {
+                                warn!("File {} is locked (attempt {}/5): {}. Re-checking in 2s.", absolute_path.display(), attempt, e);
+                                let retry_ev = FileEvent::LocalChange {
+                                    folder_base: folder_base.clone(),
+                                    absolute_path: absolute_path.clone(),
+                                    event_type: event_type.clone(),
+                                    new_abs_path: new_abs_path.clone(),
+                                };
+                                tauri::async_runtime::spawn(async move {
+                                    sleep(Duration::from_secs(2)).await;
+                                    if let Some(tx) = get_event_sender() {
+                                        let _ = tx.try_send(retry_ev);
+                                    }
+                                });
+                            } else {
+                                let mut map = locked_retry_map().lock().unwrap_or_else(|e| e.into_inner());
+                                map.remove(&absolute_path);
+                                warn!("File {} stayed locked after 5 checks; waiting for next OS event.", absolute_path.display());
+                            }
                             return;
+                        }
+                        if let Ok(mut map) = locked_retry_map().lock() {
+                            map.remove(&absolute_path);
                         }
 
                         size = metadata.len();

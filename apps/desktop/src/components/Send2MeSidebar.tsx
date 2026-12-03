@@ -3,6 +3,7 @@ import {
   Activity,
   ArrowLeftRight,
   ChevronLeft,
+  FolderSync,
   HardDrive,
   History,
   MonitorSmartphone,
@@ -356,7 +357,7 @@ export const Send2MeSidebar: React.FC<Send2MeSidebarProps> = ({
     },
     { id: 'history', label: 'History', icon: History },
     { id: 'devices', label: 'Devices', icon: MonitorSmartphone },
-    { id: 'sync', label: 'Sync', icon: RefreshCw },
+    { id: 'sync', label: 'Sync', icon: FolderSync },
     { id: 'drive', label: 'Drive', icon: HardDrive },
     { id: 'settings', label: 'Settings', icon: Settings },
   ];

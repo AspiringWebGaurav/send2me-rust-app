@@ -59,6 +59,8 @@ pub struct SyncTransactionRecord {
     pub file_name: String,
     pub file_size: u64,
     pub direction: String, // "Upload" or "Download"
+    pub action: String,    // "Pasted", "Deleted", "Renamed"
+    pub device_name: String,
     pub speed_bps: u64,
     pub duration_ms: u64,
     pub timestamp: i64,
@@ -162,6 +164,14 @@ impl ManifestDb {
         // Migrate legacy manifest databases without losing state
         let _ = conn.execute(
             "ALTER TABLE files ADD COLUMN modified_ns INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE sync_transactions ADD COLUMN action TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE sync_transactions ADD COLUMN device_name TEXT NOT NULL DEFAULT ''",
             [],
         );
 
@@ -458,22 +468,27 @@ impl ManifestDb {
         Ok(())
     }
 
+    pub fn touch_queue_heartbeat(&self, op_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Utc::now().timestamp();
+        conn.execute(
+            "UPDATE queue SET next_retry_at = ?1 WHERE op_id = ?2 AND status = 'Transferring'",
+            (now, op_id),
+        )?;
+        Ok(())
+    }
+
     pub fn recover_stale_intents(&self) -> Result<usize> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let now = Utc::now().timestamp();
-        
-        // Move to dead if retried too many times
-        conn.execute(
-            "UPDATE queue SET status = 'Dead' WHERE status = 'Failed' AND retry_count >= 10",
-            [],
-        )?;
         
         let updated = conn.execute(
             "UPDATE queue 
              SET status = 'Pending', 
                  retry_count = retry_count + 1,
-                 next_retry_at = ?1 + (10 * (1 << min(retry_count, 6)))
+                 next_retry_at = ?1 + min(10 * (1 << min(retry_count, 4)), 60)
              WHERE status = 'Failed' 
+                OR status = 'Dead'
                 OR (status = 'Transferring' AND next_retry_at < ?1 - 300)",
             [now],
         )?;
@@ -496,12 +511,14 @@ impl ManifestDb {
     pub fn insert_sync_transaction(&self, record: &SyncTransactionRecord) -> Result<()> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
-            "INSERT INTO sync_transactions (op_id, timestamp, direction, file_name, file_size, duration_ms, speed_bps) 
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO sync_transactions (op_id, timestamp, direction, action, device_name, file_name, file_size, duration_ms, speed_bps) 
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             (
                 &record.op_id,
                 record.timestamp,
                 &record.direction,
+                &record.action,
+                &record.device_name,
                 &record.file_name,
                 record.file_size,
                 record.duration_ms,
@@ -514,7 +531,7 @@ impl ManifestDb {
     pub fn get_transactions(&self, limit: usize) -> Result<Vec<SyncTransactionRecord>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(
-            "SELECT op_id, timestamp, direction, file_name, file_size, duration_ms, speed_bps 
+            "SELECT op_id, timestamp, direction, action, device_name, file_name, file_size, duration_ms, speed_bps 
              FROM sync_transactions 
              ORDER BY timestamp DESC 
              LIMIT ?1"
@@ -525,10 +542,12 @@ impl ManifestDb {
                 op_id: row.get(0)?,
                 timestamp: row.get(1)?,
                 direction: row.get(2)?,
-                file_name: row.get(3)?,
-                file_size: row.get(4)?,
-                duration_ms: row.get(5)?,
-                speed_bps: row.get(6)?,
+                action: row.get(3)?,
+                device_name: row.get(4)?,
+                file_name: row.get(5)?,
+                file_size: row.get(6)?,
+                duration_ms: row.get(7)?,
+                speed_bps: row.get(8)?,
             })
         })?;
         
@@ -574,5 +593,31 @@ impl ManifestDb {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute("DELETE FROM sync_transactions", [])?;
         Ok(())
+    }
+
+    pub fn delete_transaction(&self, op_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute("DELETE FROM sync_transactions WHERE op_id = ?1", [op_id])?;
+        Ok(())
+    }
+
+    pub fn enqueue_retry_for_file_name(&self, file_name: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT id FROM files WHERE is_deleted = 0 AND (relative_path = ?1 OR relative_path LIKE '%/' || ?1) LIMIT 1",
+        )?;
+        let file_id: Option<String> = stmt.query_row([file_name], |row| row.get(0)).ok();
+        drop(stmt);
+        let Some(fid) = file_id else {
+            return Ok(false);
+        };
+        let now = Utc::now().timestamp();
+        let new_op = uuid::Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO queue (op_id, file_id, intent, status, retry_count, next_retry_at) VALUES (?1, ?2, 'Modify', 'Pending', 0, ?3)",
+            (&new_op, &fid, now),
+        )?;
+        self.queue_notify.notify_one();
+        Ok(true)
     }
 }

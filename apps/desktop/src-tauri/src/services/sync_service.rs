@@ -35,7 +35,7 @@ pub async fn send_bind_request(
             match network_manager.resolve_code_mapping(&target_code).await {
                 Ok(id) => id.to_string(),
                 Err(_e) => {
-                    return Err("Could not find device on network: Code not found on global DHT".to_string());
+                    return Err("No active device found with this code. Please check the submitted code and make sure the other PC is online.".to_string());
                 }
             }
         }
@@ -108,8 +108,15 @@ pub async fn send_bind_request(
 
     let response: StreamMessage = serde_json::from_slice(&response_bytes).map_err(|e| e.to_string())?;
     match response {
-        StreamMessage::FolderSyncBindResponse { accepted } => {
+        StreamMessage::FolderSyncBindResponse { accepted, device_name: resp_name, os: resp_os, reason } => {
             if !accepted {
+                if reason.as_deref() == Some("SYNC_NOT_ACTIVATED") {
+                    let target_label = resp_name.unwrap_or_else(|| "This user".into());
+                    return Err(format!(
+                        "{} has not activated the Sync feature. Ask them to enable Folder Sync in Settings.",
+                        target_label
+                    ));
+                }
                 return Ok(false);
             }
             
@@ -121,14 +128,20 @@ pub async fn send_bind_request(
                 prompts.insert(prompt_id.clone(), tx);
             }
             
-            let target_name = {
-                let registry = state.peer_registry.read().await;
-                registry.values().find(|(b, _)| b.node_id == node_id_str).map(|(b, _)| b.hostname.clone()).unwrap_or_else(|| "Unknown".into())
-            };
-            let target_os = {
-                let registry = state.peer_registry.read().await;
-                registry.values().find(|(b, _)| b.node_id == node_id_str).map(|(b, _)| b.os.clone()).unwrap_or_else(|| "Unknown".into())
-            };
+            let target_name = resp_name.unwrap_or_else(|| {
+                let registry = state.peer_registry.try_read();
+                registry
+                    .ok()
+                    .and_then(|r| r.values().find(|(b, _)| b.node_id == node_id_str).map(|(b, _)| b.hostname.clone()))
+                    .unwrap_or_else(|| "Bonded PC".into())
+            });
+            let target_os = resp_os.unwrap_or_else(|| {
+                let registry = state.peer_registry.try_read();
+                registry
+                    .ok()
+                    .and_then(|r| r.values().find(|(b, _)| b.node_id == node_id_str).map(|(b, _)| b.os.clone()))
+                    .unwrap_or_else(|| "Unknown".into())
+            });
             
             let payload = serde_json::json!({
                 "remote_endpoint_id": node_id_str,
@@ -155,21 +168,32 @@ pub async fn send_bind_request(
             let _ = send.flush().await;
             let _ = send.finish();
             
+            // 8. Verify receiver ACK before recording bonded device (prevents half-bonded state)
+            let ack_verified = tokio::time::timeout(tokio::time::Duration::from_secs(10), async {
+                let mut len_buf = [0u8; 4];
+                recv.read_exact(&mut len_buf).await?;
+                let len = u32::from_be_bytes(len_buf) as usize;
+                if len > transfer::stream::TransferStream::MAX_CONTROL_MESSAGE_SIZE {
+                    return Err(anyhow::anyhow!("Ack too large"));
+                }
+                let mut buf = vec![0u8; len];
+                recv.read_exact(&mut buf).await?;
+                let ack_msg: StreamMessage = serde_json::from_slice(&buf)?;
+                Ok::<bool, anyhow::Error>(matches!(ack_msg, StreamMessage::FolderSyncBindAck))
+            })
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or(false);
+
             if user_accepted {
+                if !ack_verified {
+                    return Err("Remote device did not confirm finalization".into());
+                }
                 let mut manager = state.sync_manager.write().await;
                 manager.add_bonded_device(node_id_str.clone(), target_name, target_os);
                 let _ = _app.emit("folder-sync-bind-success", ());
             }
-            
-            // Wait for receiver to acknowledge they successfully processed the Finalize message
-            let _ = tokio::time::timeout(tokio::time::Duration::from_secs(10), async {
-                let mut len_buf = [0u8; 4];
-                if recv.read_exact(&mut len_buf).await.is_ok() {
-                    let len = u32::from_be_bytes(len_buf) as usize;
-                    let mut buf = vec![0u8; len];
-                    let _ = recv.read_exact(&mut buf).await;
-                }
-            }).await;
             
             Ok(user_accepted)
         },
@@ -217,51 +241,36 @@ pub async fn get_bonded_devices(state: tauri::State<'_, AppState>) -> Result<Vec
 
 #[tauri::command]
 pub async fn remove_bonded_device(id: String, state: tauri::State<'_, AppState>, app: tauri::AppHandle) -> Result<(), String> {
-    // 1. Tell remote to unbind if it's online
+    // 1. Remove locally & persist pending unbind so offline peers unbind when back online
+    {
+        let mut manager = state.sync_manager.write().await;
+        manager.remove_bonded_device(&id);
+        manager.add_pending_unbind(&id);
+    }
+    let _ = app.emit("bonded-devices-updated", ());
+
+    // 2. Try notifying remote immediately (if offline, pipeline_maintainer delivers it later)
     let network_manager = state.network_manager.clone();
-    
-    // We run this as a fast background task so it doesn't block the UI unbind
+    let sync_manager_arc = state.sync_manager.clone();
     let node_id_clone = id.clone();
     let my_node_id = network_manager.node_id().to_string();
     tokio::spawn(async move {
-        tracing::info!("Attempting to send Unbind to {}", node_id_clone);
-        if let Ok(connection) = tokio::time::timeout(std::time::Duration::from_secs(10), network_manager.connect(&node_id_clone)).await {
-            if let Ok(connection) = connection {
-                tracing::info!("Connected to {}, opening bi-stream", node_id_clone);
-                if let Ok((mut send, mut recv)) = connection.open_bi().await {
-                    tracing::info!("Opened bi-stream, sending Unbind request");
-                    let unbind_req = transfer::stream::StreamMessage::FolderSyncUnbind { node_id: my_node_id };
-                    if let Ok(bytes) = serde_json::to_vec(&unbind_req) {
-                        let _ = send.write_u32(bytes.len() as u32).await;
-                        let _ = send.write_all(&bytes).await;
-                        let _ = send.flush().await;
-                        tracing::info!("Unbind sent successfully to {}", node_id_clone);
-                    }
-                    let _ = send.finish();
-                    
-                    // Crucial: Wait for the receiver to acknowledge/close the stream
-                    // If we don't wait, dropping the connection immediately will abort the stream
-                    // before the packets even leave the local network stack!
-                    let mut buf = [0u8; 1];
-                    let _ = recv.read(&mut buf).await;
-                    tracing::info!("Receiver closed stream, unbind complete");
-                } else {
-                    tracing::error!("Failed to open bi-stream to {}", node_id_clone);
+        if let Ok(Ok(connection)) = tokio::time::timeout(std::time::Duration::from_secs(10), network_manager.connect(&node_id_clone)).await {
+            if let Ok((mut send, mut recv)) = connection.open_bi().await {
+                let unbind_req = transfer::stream::StreamMessage::FolderSyncUnbind { node_id: my_node_id };
+                if let Ok(bytes) = serde_json::to_vec(&unbind_req) {
+                    let _ = send.write_u32(bytes.len() as u32).await;
+                    let _ = send.write_all(&bytes).await;
+                    let _ = send.flush().await;
                 }
-            } else {
-                tracing::error!("Failed to connect to {}", node_id_clone);
+                let _ = send.finish();
+                let mut buf = [0u8; 1];
+                let _ = recv.read(&mut buf).await;
+                let mut manager = sync_manager_arc.write().await;
+                manager.remove_pending_unbind(&node_id_clone);
             }
-        } else {
-            tracing::error!("Timeout connecting to {}", node_id_clone);
         }
     });
-
-    // 2. Remove locally
-    let mut manager = state.sync_manager.write().await;
-    manager.remove_bonded_device(&id);
-    
-    // 3. Emit update event to UI
-    let _ = app.emit("bonded-devices-updated", ());
     
     Ok(())
 }
@@ -270,8 +279,78 @@ pub async fn remove_bonded_device(id: String, state: tauri::State<'_, AppState>,
 pub async fn get_action_history(state: State<'_, AppState>) -> Result<Vec<sync::manifest::SyncTransactionRecord>, String> {
     let db = state.manifest_db.clone();
     tokio::task::spawn_blocking(move || {
-        db.get_transactions(100)
+        db.get_transactions(200)
     }).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn clear_action_history(state: State<'_, AppState>) -> Result<(), String> {
+    let db = state.manifest_db.clone();
+    tokio::task::spawn_blocking(move || {
+        db.clear_transactions()
+    }).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn retry_sync_file(
+    file_name: String,
+    op_id: String,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let db = state.manifest_db.clone();
+    tokio::task::spawn_blocking(move || {
+        let _ = db.delete_transaction(&op_id);
+        db.enqueue_retry_for_file_name(&file_name)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn delete_sync_file_from_disk(
+    file_name: String,
+    op_id: String,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let folders: Vec<String> = {
+        let manager = state.sync_manager.read().await;
+        manager
+            .bonded_devices
+            .iter()
+            .flat_map(|d| d.sync_folders.iter().map(|f| f.path.clone()))
+            .collect()
+    };
+
+    let mut deleted_any = false;
+    for folder in folders {
+        let candidate = std::path::Path::new(&folder).join(&file_name);
+        if candidate.exists() && candidate.is_file() {
+            if std::fs::remove_file(&candidate).is_ok() {
+                deleted_any = true;
+            }
+        }
+    }
+
+    let db = state.manifest_db.clone();
+    let _ = tokio::task::spawn_blocking(move || db.delete_transaction(&op_id)).await;
+    Ok(deleted_any)
+}
+
+#[tauri::command]
+pub async fn open_bonded_sync_folder(state: State<'_, AppState>) -> Result<(), String> {
+    let path = {
+        let manager = state.sync_manager.read().await;
+        manager
+            .bonded_devices
+            .iter()
+            .flat_map(|d| d.sync_folders.iter().map(|f| f.path.clone()))
+            .next()
+    };
+    if let Some(p) = path {
+        crate::services::sync_service::open_sync_folder(p).await?;
+    }
+    Ok(())
 }
 
 

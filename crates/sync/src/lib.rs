@@ -30,6 +30,8 @@ pub fn is_ignored_sync_file(path: &Path) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.contains(".sync.tmp")
         || lower.starts_with("unconfirmed_transfer_")
+        || lower.starts_with("unconfirmed.")
+        || lower.contains(".unconfirmed.")
         || lower.ends_with(".send2me.secret")
         || lower.starts_with("~$")
         || lower.starts_with(".~lock.")

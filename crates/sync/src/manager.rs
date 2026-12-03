@@ -23,6 +23,7 @@ pub struct BondedDevice {
 
 pub struct SyncManager {
     pub bonded_devices: Vec<BondedDevice>,
+    pub pending_unbinds: Vec<String>,
     bond_notify: Arc<Notify>,
 }
 
@@ -44,7 +45,17 @@ impl SyncManager {
         } else {
             Vec::new()
         };
-        Self { bonded_devices, bond_notify: Arc::new(Notify::new()) }
+        let unbind_path = Self::pending_unbinds_path();
+        let pending_unbinds = if unbind_path.exists() {
+            if let Ok(data) = std::fs::read_to_string(&unbind_path) {
+                serde_json::from_str::<Vec<String>>(&data).unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        Self { bonded_devices, pending_unbinds, bond_notify: Arc::new(Notify::new()) }
     }
     
     pub fn get_bond_notify(&self) -> Arc<Notify> {
@@ -59,6 +70,37 @@ impl SyncManager {
         path.push("sync.json");
         path
     }
+
+    fn pending_unbinds_path() -> PathBuf {
+        let mut path = dirs::config_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
+        let suffix = std::env::var("SEND2ME_APP_DIR_SUFFIX").unwrap_or_default();
+        path.push(format!("send2me{}", suffix));
+        std::fs::create_dir_all(&path).unwrap_or_default();
+        path.push("pending_unbinds.json");
+        path
+    }
+
+    pub fn save_pending_unbinds(&self) {
+        let path = Self::pending_unbinds_path();
+        if let Ok(data) = serde_json::to_string_pretty(&self.pending_unbinds) {
+            let _ = std::fs::write(&path, data);
+        }
+    }
+
+    pub fn add_pending_unbind(&mut self, node_id: &str) {
+        if !self.pending_unbinds.iter().any(|id| id == node_id) {
+            self.pending_unbinds.push(node_id.to_string());
+            self.save_pending_unbinds();
+        }
+    }
+
+    pub fn remove_pending_unbind(&mut self, node_id: &str) {
+        let before = self.pending_unbinds.len();
+        self.pending_unbinds.retain(|id| id != node_id);
+        if self.pending_unbinds.len() != before {
+            self.save_pending_unbinds();
+        }
+    }
     
     pub fn save(&self) {
         let path = Self::sync_path();
@@ -68,6 +110,7 @@ impl SyncManager {
     }
 
     pub fn add_bonded_device(&mut self, node_id: String, device_name: String, os: String) {
+        self.remove_pending_unbind(&node_id);
         if !self.bonded_devices.iter().any(|d| d.node_id == node_id) {
             let mut sync_folders = Vec::new();
             

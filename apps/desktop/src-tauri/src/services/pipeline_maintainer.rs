@@ -13,14 +13,38 @@ pub fn spawn(
     tauri::async_runtime::spawn(async move {
         let sync_notify = crate::services::settings_service::get_sync_runtime_notify();
         
+        let _ = cached_settings;
         loop {
-            let sync_enabled = cached_settings.read().await.enable_folder_sync;
-            let bonded_devices = {
+            let (bonded_devices, pending_unbinds) = {
                 let manager = sync_manager.read().await;
-                manager.bonded_devices.clone()
+                (manager.bonded_devices.clone(), manager.pending_unbinds.clone())
             };
 
-            if !sync_enabled || bonded_devices.is_empty() {
+            // Deliver any queued offline unbinds when peers return online
+            for unbind_node_id in pending_unbinds {
+                let net_clone = network_manager.clone();
+                let sm_clone = sync_manager.clone();
+                let my_node_id = net_clone.node_id().to_string();
+                tauri::async_runtime::spawn(async move {
+                    if let Ok(Ok(conn)) = tokio::time::timeout(Duration::from_secs(4), net_clone.connect(&unbind_node_id)).await {
+                        if let Ok((mut send, mut recv)) = conn.open_bi().await {
+                            let req = StreamMessage::FolderSyncUnbind { node_id: my_node_id };
+                            if let Ok(bytes) = serde_json::to_vec(&req) {
+                                let _ = send.write_u32(bytes.len() as u32).await;
+                                let _ = send.write_all(&bytes).await;
+                                let _ = send.flush().await;
+                            }
+                            let _ = send.finish();
+                            let mut buf = [0u8; 1];
+                            let _ = recv.read(&mut buf).await;
+                            let mut manager = sm_clone.write().await;
+                            manager.remove_pending_unbind(&unbind_node_id);
+                        }
+                    }
+                });
+            }
+
+            if bonded_devices.is_empty() {
                 tokio::select! {
                     _ = sync_notify.notified() => {}
                     _ = time::sleep(Duration::from_secs(60)) => {}

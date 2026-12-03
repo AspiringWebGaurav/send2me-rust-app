@@ -10,15 +10,16 @@ interface ModalProps {
   className?: string;
   initialFocusRef?: React.RefObject<HTMLElement | null>;
   showCloseButton?: boolean;
+  dismissible?: boolean;
   title?: string;
 }
 
-export function Modal({ isOpen, onClose, children, className, initialFocusRef, showCloseButton = true, title }: ModalProps) {
+export function Modal({ isOpen, onClose, children, className, initialFocusRef, showCloseButton = true, dismissible = true, title }: ModalProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!isOpen) return;
-    const handleEsc = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    const handleEsc = (e: KeyboardEvent) => { if (dismissible && e.key === "Escape") onClose(); };
     window.addEventListener("keydown", handleEsc);
     document.body.style.overflow = "hidden";
 
@@ -44,7 +45,7 @@ export function Modal({ isOpen, onClose, children, className, initialFocusRef, s
       window.removeEventListener("keydown", trap);
       document.body.style.overflow = "";
     };
-  }, [isOpen, onClose, initialFocusRef]);
+  }, [isOpen, onClose, initialFocusRef, dismissible]);
 
   return (
     <AnimatePresence>
@@ -56,8 +57,8 @@ export function Modal({ isOpen, onClose, children, className, initialFocusRef, s
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             transition={{ duration: 0.18 }}
-            className="fixed inset-0 bg-background/75 backdrop-blur-sm"
-            onClick={onClose}
+            className="fixed inset-0 bg-background/90 backdrop-blur-xl"
+            onClick={dismissible ? onClose : undefined}
             aria-hidden="true"
           />
           <motion.div

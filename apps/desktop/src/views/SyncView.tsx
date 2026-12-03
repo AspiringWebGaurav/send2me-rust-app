@@ -7,12 +7,12 @@ import {
   Clock,
   Folder,
   Link2,
+  Link2Off,
   Loader2,
   Monitor,
   Plus,
   RefreshCw,
   ShieldCheck,
-  Trash2,
   X,
   Zap,
 } from 'lucide-react';
@@ -21,6 +21,7 @@ import { useSettingsStore } from '../stores/useSettingsStore';
 import { useNavigationStore } from '../stores/useNavigationStore';
 import { sanitizePairingCode } from '../lib/pairing';
 import { formatFileSize } from '../utils/formatters';
+import { ConfirmModal } from '../components/ConfirmModal';
 
 interface LiveSyncTransaction {
   op_id: string;
@@ -53,7 +54,7 @@ export const SyncView: React.FC = () => {
   const [bindCode, setBindCode] = useState('');
   const [isBinding, setIsBinding] = useState(false);
   const [bindMessage, setBindMessage] = useState<string | null>(null);
-  const [confirmUnbindId, setConfirmUnbindId] = useState<string | null>(null);
+  const [unbindTarget, setUnbindTarget] = useState<{ node_id: string; device_name: string } | null>(null);
 
   const [transactions, setTransactions] = useState<any[]>([]);
   const [queueRecords, setQueueRecords] = useState<any[]>([]);
@@ -227,34 +228,49 @@ export const SyncView: React.FC = () => {
       </div>
 
       {showBindBar && (
-        <div className="shrink-0 border border-zinc-200 dark:border-zinc-800 rounded-md bg-zinc-50 dark:bg-zinc-900/70 p-2.5 flex items-center justify-between gap-2.5">
+        <div className="shrink-0 border border-zinc-200 dark:border-zinc-800 rounded-md bg-zinc-50 dark:bg-zinc-900/70 p-2.5 flex flex-col gap-2">
           <div className="flex items-center gap-2">
-            <Link2 className="w-3.5 h-3.5 text-zinc-500" />
-            <input
-              type="text"
-              maxLength={4}
-              value={bindCode}
-              onChange={(e) => {
-                setBindMessage(null);
-                setBindCode(sanitizePairingCode(e.target.value));
-              }}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') void handleSendBind();
-              }}
-              placeholder="CODE"
-              className="w-24 h-8 px-2 rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-center font-mono text-sm font-bold tracking-[0.2em] uppercase"
-            />
+            <Link2 className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+            <div className="relative flex items-center shrink-0">
+              <input
+                type="text"
+                maxLength={4}
+                value={bindCode}
+                onChange={(e) => {
+                  setBindMessage(null);
+                  setBindCode(sanitizePairingCode(e.target.value));
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void handleSendBind();
+                }}
+                placeholder="CODE"
+                className="w-28 h-8 pl-2.5 pr-6 rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-center font-mono text-sm font-bold tracking-[0.2em] uppercase"
+              />
+              {bindCode.length > 0 && !isBinding && (
+                <button
+                  type="button"
+                  aria-label="Clear code"
+                  onClick={() => {
+                    setBindCode('');
+                    setBindMessage(null);
+                  }}
+                  className="absolute right-1.5 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
             <button
               type="button"
               onClick={() => void handleSendBind()}
               disabled={bindCode.length !== 4 || isBinding}
-              className="h-8 px-3 rounded bg-zinc-950 dark:bg-zinc-100 text-white dark:text-zinc-950 text-[11px] font-mono-tabular font-bold disabled:opacity-40 cursor-pointer"
+              className="h-8 px-3 rounded bg-zinc-950 dark:bg-zinc-100 text-white dark:text-zinc-950 text-[11px] font-mono-tabular font-bold disabled:opacity-40 cursor-pointer shrink-0 whitespace-nowrap"
             >
               {isBinding ? 'Waiting accept...' : 'Send Bind Request'}
             </button>
           </div>
           {bindMessage && (
-            <span className="text-[11px] font-mono-tabular text-red-500 truncate">{bindMessage}</span>
+            <span className="text-[11px] font-mono-tabular text-red-500 leading-snug">{bindMessage}</span>
           )}
         </div>
       )}
@@ -300,8 +316,16 @@ export const SyncView: React.FC = () => {
                 No bonded sync devices
               </div>
               <p className="text-[11.5px] text-zinc-500 dark:text-zinc-400 mt-1">
-                Click Bind above and enter another device&apos;s code to sync folders live.
+                Enter another device&apos;s code to sync folders live.
               </p>
+              <button
+                type="button"
+                onClick={() => setShowBindBar(true)}
+                className="mt-4 h-8 px-3.5 rounded bg-zinc-950 dark:bg-zinc-100 text-white dark:text-zinc-950 text-[11.5px] font-mono-tabular font-bold inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Bind Device</span>
+              </button>
             </div>
           ) : (
             <div className="grid grid-cols-2 gap-2.5">
@@ -311,20 +335,32 @@ export const SyncView: React.FC = () => {
                   className="border border-zinc-200 dark:border-zinc-800 rounded-md bg-white dark:bg-zinc-900/60 p-3 flex flex-col justify-between gap-2.5"
                 >
                   <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <Monitor className="w-4 h-4 text-zinc-700 dark:text-zinc-300 shrink-0" />
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="w-8 h-8 rounded-md border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800/80 flex items-center justify-center shrink-0">
+                        <Monitor className="w-4 h-4 text-zinc-700 dark:text-zinc-300" />
+                      </div>
                       <div className="min-w-0">
                         <div className="text-[12.5px] font-semibold truncate">{device.device_name}</div>
-                        <div className="text-[10px] font-mono-tabular uppercase text-zinc-400">
-                          {device.os} &bull;{' '}
-                          <span className={device.is_online ? 'text-emerald-500 font-semibold' : ''}>
+                        <div className="text-[10px] font-mono-tabular uppercase text-zinc-400 inline-flex items-center gap-1.5">
+                          <span>{device.os}</span>
+                          <span>&bull;</span>
+                          <span
+                            className={`inline-flex items-center gap-1 ${
+                              device.is_online ? 'text-emerald-600 dark:text-emerald-400 font-semibold' : ''
+                            }`}
+                          >
+                            <span
+                              className={`w-1.5 h-1.5 rounded-full ${
+                                device.is_online ? 'bg-emerald-500' : 'bg-zinc-400'
+                              }`}
+                            />
                             {device.is_online ? 'Online' : 'Offline'}
                           </span>
                         </div>
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-1 shrink-0">
+                    <div className="flex items-center gap-1.5 shrink-0">
                       <button
                         type="button"
                         onClick={() => void handleTestBridge(device.node_id, device.device_name)}
@@ -334,26 +370,17 @@ export const SyncView: React.FC = () => {
                         <Zap className="w-3 h-3" />
                         <span>Test</span>
                       </button>
-                      {confirmUnbindId === device.node_id ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            void removeBondedDevice(device.node_id);
-                            setConfirmUnbindId(null);
-                          }}
-                          className="h-6 px-2 rounded bg-red-600 text-white text-[10px] font-mono-tabular font-bold cursor-pointer"
-                        >
-                          Unbind
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => setConfirmUnbindId(device.node_id)}
-                          className="w-6 h-6 flex items-center justify-center rounded text-zinc-400 hover:text-red-500 cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setUnbindTarget({ node_id: device.node_id, device_name: device.device_name })
+                        }
+                        title="Unbind device"
+                        className="h-6 px-2 rounded border border-zinc-200 dark:border-zinc-700 text-[10px] font-mono-tabular font-semibold text-zinc-600 dark:text-zinc-300 inline-flex items-center gap-1 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-red-600 dark:hover:text-red-400 cursor-pointer"
+                      >
+                        <Link2Off className="w-3 h-3" />
+                        <span>Unbind</span>
+                      </button>
                     </div>
                   </div>
 
@@ -401,9 +428,9 @@ export const SyncView: React.FC = () => {
           <div className="border border-zinc-200 dark:border-zinc-800 rounded-md bg-white dark:bg-zinc-900/50 divide-y divide-zinc-100 dark:divide-zinc-800/80">
             {Object.values(liveTransactions).map((tx) => (
               <div key={tx.op_id} className="p-3 space-y-1.5">
-                <div className="flex items-center justify-between text-[12px]">
-                  <span className="font-semibold truncate">{tx.file_name}</span>
-                  <span className="font-mono-tabular text-[10.5px] text-emerald-600 font-semibold">
+                <div className="flex items-center justify-between gap-2 text-[12px]">
+                  <span className="font-semibold truncate min-w-0 flex-1">{tx.file_name}</span>
+                  <span className="font-mono-tabular text-[10.5px] text-emerald-600 font-semibold shrink-0 whitespace-nowrap">
                     {tx.direction} &bull; {tx.progress_percent.toFixed(0)}%
                   </span>
                 </div>
@@ -461,6 +488,20 @@ export const SyncView: React.FC = () => {
           </div>
         )}
       </div>
+      <ConfirmModal
+        isOpen={Boolean(unbindTarget)}
+        onClose={() => setUnbindTarget(null)}
+        onConfirm={() => {
+          if (unbindTarget) {
+            void removeBondedDevice(unbindTarget.node_id);
+          }
+          setUnbindTarget(null);
+        }}
+        tone="danger"
+        title={`Unbind ${unbindTarget?.device_name || 'Device'}?`}
+        description={`Folder sync with ${unbindTarget?.device_name || 'this device'} will stop on both PCs, while your local files stay safe. To sync again later, you will need to bind again using its 4-digit code.`}
+        confirmLabel="Unbind Device"
+      />
     </div>
   );
 };

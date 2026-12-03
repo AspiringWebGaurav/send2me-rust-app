@@ -61,10 +61,11 @@ pub fn spawn(
             }
         };
 
-        // Initial check based on enable_folder_sync (0 CPU/SSD load if disabled)
+        // Initial check: active whenever folder sync is enabled or at least one device is bonded (0 CPU/SSD load if neither)
         {
-            let enabled = cached_settings.read().await.enable_folder_sync;
+            let sync_setting = cached_settings.read().await.enable_folder_sync;
             let manager = sync_manager.read().await;
+            let enabled = sync_setting || !manager.bonded_devices.is_empty();
             let initial_folders: Vec<String> = manager
                 .bonded_devices
                 .iter()
@@ -81,8 +82,9 @@ pub fn spawn(
         loop {
             tokio::select! {
                 _ = sync_notify.notified() => {
-                    let enabled = cached_settings.read().await.enable_folder_sync;
+                    let sync_setting = cached_settings.read().await.enable_folder_sync;
                     let manager = sync_manager.read().await;
+                    let enabled = sync_setting || !manager.bonded_devices.is_empty();
                     let current_folders: Vec<String> = manager
                         .bonded_devices
                         .iter()
@@ -91,8 +93,9 @@ pub fn spawn(
                     sync_watches(&mut watcher, &mut bonded_folders, current_folders, enabled);
                 }
                 _ = bond_notify.notified() => {
-                    let enabled = cached_settings.read().await.enable_folder_sync;
+                    let sync_setting = cached_settings.read().await.enable_folder_sync;
                     let manager = sync_manager.read().await;
+                    let enabled = sync_setting || !manager.bonded_devices.is_empty();
                     let current_folders: Vec<String> = manager
                         .bonded_devices
                         .iter()

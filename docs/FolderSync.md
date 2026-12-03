@@ -20,9 +20,9 @@ Send2Me is designed as a **Strict Mirror**.
 
 Because Send2Me is a strict mirror, conflicts (where the same file is edited on both devices simultaneously while offline) are handled through a deterministic "last-writer-wins" approach based on the POSIX modification timestamp. The most recently modified version of the file will overwrite the older version upon the next successful connection.
 
-## Self-Healing Mechanism
+## Self-Healing & Failsafe Mechanism
 
-File transfers can be interrupted if a laptop goes to sleep or drops its WiFi connection. Send2Me's sync engine is fully self-healing.
-- Active transfers are checkpointed.
-- Upon reconnection, the sync engine re-evaluates the manifest delta.
-- Any partially transferred files will resume, and any missed events (files created while offline) will be immediately queued and processed.
+File transfers can be interrupted by sleep, Wi-Fi drops, disk-space limits, or mid-transfer deletions. Send2Me's sync engine is event-driven and failsafe:
+- **Persistent Queue & Heartbeat:** Active transfers send a 30s heartbeat so multi-GB syncs are never marked stale mid-flight, and interrupted transfers retry automatically on reconnection.
+- **Instant Mid-Sync Delete & Temp Cleanup:** Deleting a file mid-transfer immediately cancels both sender and receiver streams and removes any `.sync.tmp` staging file via RAII `SyncTempGuard`.
+- **Out-of-Space Handling:** When a receiving PC lacks disk space, both PCs log the `No Space` event in **History → Sync Log**—allowing the sender to **Retry** or **Delete from disk**, and the receiver to **Open Folder** and free space.

@@ -90,11 +90,25 @@ impl SyncQueueEngine {
                     let dispatch = dispatch_fn.clone();
                     let db_clone = db.clone();
 
-                    // Spawn the isolated worker task
+                    // Spawn the isolated worker task with an active heartbeat so long transfers
+                    // (e.g. 1GB - 10GB+) are never treated as stale by RecoveryEngine.
                     tokio::spawn(async move {
                         let _permit = permit; // Permit is held for the lifetime of this task
-                        
-                        match dispatch(record.clone()).await {
+                        let hb_db = db_clone.clone();
+                        let hb_op = op_id.clone();
+                        let heartbeat = tokio::spawn(async move {
+                            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+                            ticker.tick().await;
+                            loop {
+                                ticker.tick().await;
+                                let _ = hb_db.touch_queue_heartbeat(&hb_op);
+                            }
+                        });
+
+                        let dispatch_res = dispatch(record.clone()).await;
+                        heartbeat.abort();
+
+                        match dispatch_res {
                             Ok(_) => {
                                 // Success! Remove from queue.
                                 if let Err(e) = db_clone.remove_queue_item(&op_id) {
@@ -103,9 +117,9 @@ impl SyncQueueEngine {
                             }
                             Err(e) => {
                                 tracing::warn!("Transfer failed for op {}: {}", op_id, e);
-                                // Calculate exponential backoff: base * 2^retry capped at 300s
+                                // Persistent retry with capped 60s backoff
                                 let retry_count = record.retry_count + 1;
-                                let backoff_secs = (5_u64 * 2_u64.pow(retry_count.min(6) as u32)).min(300);
+                                let backoff_secs = (5_u64 * 2_u64.pow(retry_count.min(4) as u32)).min(60);
                                 let next_retry = Utc::now().timestamp() + (backoff_secs as i64);
 
                                 // Direct update — bypass enqueue_intent to avoid triggering

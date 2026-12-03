@@ -327,6 +327,11 @@ pub async fn handle_incoming_connection(
     }
 
     // Bi-stream loop: control (metadata + pre-flight response).
+    #[allow(deprecated)]
+    let authenticated_peer_id = iroh::net::endpoint::get_remote_node_id(&connection)
+        .ok()
+        .map(|id| id.to_string());
+
     loop {
         let (mut send_stream, mut recv_stream) = match connection.accept_bi().await {
             Ok(pair) => pair,
@@ -344,36 +349,102 @@ pub async fn handle_incoming_connection(
 
         let meta = match msg {
             StreamMessage::FolderSyncBindRequest { node_id, device_name, os } => {
+                // Authenticate claimed node_id against the verified QUIC peer identity
+                if let Some(ref peer_id) = authenticated_peer_id {
+                    if peer_id != &node_id {
+                        tracing::warn!(
+                            "Rejected spoofed FolderSyncBindRequest: claimed {} vs QUIC {}",
+                            node_id,
+                            peer_id
+                        );
+                        let _ = send_stream.finish();
+                        continue;
+                    }
+                }
+                let verified_node_id = authenticated_peer_id.clone().unwrap_or(node_id);
+
+                // Check if this device has Folder Sync activated in Settings
+                let (sync_activated, already_bonded) = {
+                    let sync_setting = cached_settings.read().await.enable_folder_sync;
+                    let sync_manager = app_handle.state::<AppState>().sync_manager.clone();
+                    let manager = sync_manager.read().await;
+                    let bonded = manager.bonded_devices.iter().any(|d| d.node_id == verified_node_id);
+                    (sync_setting || !manager.bonded_devices.is_empty(), bonded)
+                };
+
+                if !sync_activated {
+                    let local_name = std::env::var("COMPUTERNAME")
+                        .unwrap_or_else(|_| std::env::var("HOSTNAME").unwrap_or_else(|_| "This user".into()));
+                    let reject_resp = StreamMessage::FolderSyncBindResponse {
+                        accepted: false,
+                        device_name: Some(local_name),
+                        os: Some(std::env::consts::OS.to_string()),
+                        reason: Some("SYNC_NOT_ACTIVATED".to_string()),
+                    };
+                    if let Ok(bytes) = serde_json::to_vec(&reject_resp) {
+                        let _ = send_stream.write_u32(bytes.len() as u32).await;
+                        let _ = send_stream.write_all(&bytes).await;
+                        let _ = send_stream.flush().await;
+                    }
+                    let _ = send_stream.finish();
+                    continue;
+                }
+
+                let prompt_rx = {
+                    let prompts_arc = app_handle.state::<AppState>().transfer_prompts.clone();
+                    let mut prompts = prompts_arc.lock().await;
+                    if already_bonded || prompts.contains_key(&verified_node_id) {
+                        drop(prompts);
+                        let reject_resp = StreamMessage::FolderSyncBindResponse {
+                            accepted: false,
+                            device_name: None,
+                            os: None,
+                            reason: None,
+                        };
+                        if let Ok(bytes) = serde_json::to_vec(&reject_resp) {
+                            let _ = send_stream.write_u32(bytes.len() as u32).await;
+                            let _ = send_stream.write_all(&bytes).await;
+                            let _ = send_stream.flush().await;
+                        }
+                        let _ = send_stream.finish();
+                        continue;
+                    }
+                    let (prompt_tx, prompt_rx) = tokio::sync::oneshot::channel();
+                    prompts.insert(verified_node_id.clone(), prompt_tx);
+                    prompt_rx
+                };
+
+                // Keep window in system tray if hidden; emit prompt so it locks the UI until accepted/declined when opened
                 let payload = serde_json::json!({
-                    "remote_endpoint_id": node_id,
+                    "remote_endpoint_id": verified_node_id,
                     "device_name": device_name,
                     "os": os,
                 });
                 let _ = app_handle.emit("folder-sync-bind-prompt", payload);
-                // We don't continue the control loop for files on this stream
-                // The stream is now waiting for a response on the sender's side.
-                // We'll just leave this stream open. 
-                // Wait, if we drop `send_stream` it will close. We must keep it open and respond.
-                // We will stash the `send_stream` in a Map or respond immediately?
-                // `respond_to_bind_request` is a separate Tauri command. We need a way to pass the response back.
-                let (prompt_tx, prompt_rx) = tokio::sync::oneshot::channel();
-                {
-                    let prompts_arc = app_handle.state::<AppState>().transfer_prompts.clone();
-                    let mut prompts = prompts_arc.lock().await;
-                    // We use the remote endpoint ID as the prompt ID for Bind Requests
-                    prompts.insert(node_id.clone(), prompt_tx);
-                }
-                
+
                 let app_handle_spawn = app_handle.clone();
-                let node_id_clone = node_id.clone();
+                let node_id_clone = verified_node_id;
                 let device_name_clone = device_name.clone();
                 let os_clone = os.clone();
 
                 tokio::spawn(async move {
                     let mut s = send_stream;
                     let mut r = recv_stream;
-                    if let Ok((accepted, _)) = prompt_rx.await {
-                        let resp = StreamMessage::FolderSyncBindResponse { accepted };
+                    let prompt_res = tokio::time::timeout(Duration::from_secs(125), prompt_rx).await;
+                    if prompt_res.is_err() {
+                        let prompts_arc = app_handle_spawn.state::<AppState>().transfer_prompts.clone();
+                        let mut prompts = prompts_arc.lock().await;
+                        prompts.remove(&node_id_clone);
+                    }
+                    if let Ok(Ok((accepted, _))) = prompt_res {
+                        let local_name = std::env::var("COMPUTERNAME")
+                            .unwrap_or_else(|_| std::env::var("HOSTNAME").unwrap_or_else(|_| "This PC".into()));
+                        let resp = StreamMessage::FolderSyncBindResponse {
+                            accepted,
+                            device_name: Some(local_name),
+                            os: Some(std::env::consts::OS.to_string()),
+                            reason: None,
+                        };
                         if let Ok(bytes) = serde_json::to_vec(&resp) {
                             let _ = s.write_u32(bytes.len() as u32).await;
                             let _ = s.write_all(&bytes).await;
@@ -424,8 +495,20 @@ pub async fn handle_incoming_connection(
                 continue;
             }
             StreamMessage::FolderSyncUnbind { node_id } => {
+                // Only allow a peer to unbind its own authenticated QUIC node_id
+                if let Some(ref peer_id) = authenticated_peer_id {
+                    if peer_id != &node_id {
+                        tracing::warn!(
+                            "Rejected spoofed FolderSyncUnbind: claimed {} vs QUIC {}",
+                            node_id,
+                            peer_id
+                        );
+                        let _ = send_stream.finish();
+                        continue;
+                    }
+                }
                 let app_handle_spawn = app_handle.clone();
-                let sender_node_id = node_id.clone();
+                let sender_node_id = authenticated_peer_id.clone().unwrap_or(node_id);
                 let mut s = send_stream;
                 
                 tokio::spawn(async move {

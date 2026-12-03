@@ -75,7 +75,15 @@ pub enum StreamMessage {
     PauseTransfer { transfer_id: String },
     ResumeTransfer { transfer_id: String },
     FolderSyncBindRequest { node_id: String, device_name: String, os: String },
-    FolderSyncBindResponse { accepted: bool },
+    FolderSyncBindResponse {
+        accepted: bool,
+        #[serde(default)]
+        device_name: Option<String>,
+        #[serde(default)]
+        os: Option<String>,
+        #[serde(default)]
+        reason: Option<String>,
+    },
     FolderSyncBindFinalize { accepted: bool },
     FolderSyncBindAck,
     FolderSyncUnbind { node_id: String },
@@ -166,13 +174,13 @@ impl TransferStream {
         let resp_msg: StreamMessage = serde_json::from_slice(&resp_bytes)?;
         match resp_msg {
             StreamMessage::PreFlightResponse { accepted, has_space, already_exists } => {
-                if !accepted {
-                    tracing::warn!("Receiver rejected the transfer.");
-                    return Err(anyhow::anyhow!("REJECTED_BY_USER"));
-                }
                 if !has_space {
                     tracing::warn!("Receiver does not have enough disk space.");
                     return Err(anyhow::anyhow!("INSUFFICIENT_SPACE"));
+                }
+                if !accepted {
+                    tracing::warn!("Receiver rejected the transfer.");
+                    return Err(anyhow::anyhow!("REJECTED_BY_USER"));
                 }
                 if already_exists {
                     tracing::info!("Receiver already has the identical file. Short-circuiting data transfer!");

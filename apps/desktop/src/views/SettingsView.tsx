@@ -74,7 +74,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ darkMode, onSetDarkM
   const settingsSubTab = useNavigationStore((s) => s.settingsSubTab);
   const clearSettingsSubTab = useNavigationStore((s) => s.clearSettingsSubTab);
 
-  const [tab, setTab] = useState<'general' | 'sync' | 'about'>('general');
+  const [tab, setTab] = useState<'general' | 'sync' | 'about'>(
+    () => useNavigationStore.getState().settingsSubTab ?? 'general'
+  );
   const [copiedHwid, setCopiedHwid] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedFooterHwid, setCopiedFooterHwid] = useState(false);
@@ -104,6 +106,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ darkMode, onSetDarkM
   useEffect(() => {
     if (settingsSubTab) {
       setTab(settingsSubTab);
+      if (settingsSubTab === 'sync') {
+        requestAnimationFrame(() => {
+          document.getElementById('settings-folder-sync')?.scrollIntoView({
+            behavior: 'smooth',
+            block: 'center',
+          });
+        });
+      }
       clearSettingsSubTab();
     }
   }, [settingsSubTab, clearSettingsSubTab]);
@@ -547,7 +557,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ darkMode, onSetDarkM
               />
             </div>
 
-            <div className="px-4 py-3 flex items-center justify-between gap-4">
+            <div id="settings-folder-sync" className="px-4 py-3 flex items-center justify-between gap-4">
               <div>
                 <div className="text-[12.5px] font-semibold">Folder Sync</div>
                 <div className="text-[11px] text-zinc-500 dark:text-zinc-400">

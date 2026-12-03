@@ -41,14 +41,14 @@ pub fn spawn(
         // Wait 5 seconds on startup before starting the polling loop
         sleep(Duration::from_secs(5)).await;
         
+        let _ = cached_settings;
         loop {
-            let sync_enabled = cached_settings.read().await.enable_folder_sync;
             let bonded_devices = {
                 let sm = sync_manager.read().await;
                 sm.bonded_devices.clone()
             };
 
-            if !sync_enabled || bonded_devices.is_empty() {
+            if bonded_devices.is_empty() {
                 tokio::select! {
                     _ = sync_notify.notified() => {}
                     _ = sleep(Duration::from_secs(60)) => {}

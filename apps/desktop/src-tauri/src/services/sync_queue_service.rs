@@ -14,9 +14,11 @@ use std::sync::Mutex as StdMutex;
 
 pub struct CancelInfo {
     pub handle: tokio::task::AbortHandle,
+    pub cancelled: Arc<std::sync::atomic::AtomicBool>,
     pub op_id: String,
     pub app_handle: AppHandle,
     pub file_name: String,
+    pub device_name: String,
 }
 
 type ActiveTransfersMap = Arc<StdMutex<HashMap<String, Vec<CancelInfo>>>>;
@@ -27,10 +29,12 @@ pub fn cancel_sync_transfer_for_file(file_id: &str) {
         if let Ok(mut map) = map_arc.lock() {
             if let Some(infos) = map.remove(file_id) {
                 for info in infos {
+                    info.cancelled.store(true, std::sync::atomic::Ordering::Release);
                     info.handle.abort();
                     let payload = serde_json::json!({
                         "op_id": info.op_id,
                         "file_name": info.file_name,
+                        "device_name": info.device_name,
                         "direction": "Upload",
                         "progress_percent": 100.0,
                         "speed_bps": 0,
@@ -91,9 +95,13 @@ pub fn spawn(
                     .to_string_lossy()
                     .into_owned();
 
-                let targets: Vec<String> = {
+                let targets: Vec<(String, String)> = {
                     let manager = sm.read().await;
-                    manager.bonded_devices.iter().map(|d| d.node_id.clone()).collect()
+                    manager
+                        .bonded_devices
+                        .iter()
+                        .map(|d| (d.node_id.clone(), d.device_name.clone()))
+                        .collect()
                 };
 
                 if targets.is_empty() {
@@ -119,10 +127,15 @@ pub fn spawn(
 
                 let mut join_handles = Vec::new();
 
-                for target_id in targets {
+                for (target_id, target_name) in targets {
                     let net_clone = net.clone();
                     let op_id = record.op_id.clone();
                     let intent_clone = intent.clone();
+                    let action_label = match intent_clone {
+                        IntentType::Delete => "Deleted".to_string(),
+                        IntentType::Rename => "Renamed".to_string(),
+                        _ => "Pasted".to_string(),
+                    };
                     let file_meta_clone = file_meta.clone();
                     let file_name_clone = file_name.clone();
                     let absolute_path_clone = absolute_path.clone();
@@ -134,6 +147,9 @@ pub fn spawn(
                     let file_id_for_abort = file_meta_clone.id.clone();
                     let op_id_for_abort = record.op_id.clone();
                     let file_name_for_abort = file_meta_clone.relative_path.clone();
+                    let device_name_for_abort = target_name.clone();
+                    let cancelled_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let cancelled_for_task = cancelled_flag.clone();
 
                     let handle = tokio::spawn(async move {
                         let connection = match net_clone.connect_sync(&target_id).await {
@@ -210,14 +226,33 @@ pub fn spawn(
                             let app_emitter = app_clone.clone();
                             let op_id_emitter = op_id.clone();
                             let relative_path_emitter = file_meta_clone.relative_path.clone();
-                            let file_size_emitter = file_meta_clone.size;
+                            let file_size_emitter = file_size;
+                            let device_name_emitter = target_name.clone();
+                            let cancelled_for_emitter = cancelled_for_task.clone();
                             
                             tokio::spawn(async move {
                                 let start_time = std::time::Instant::now();
                                 let mut last_emit = std::time::Instant::now();
                                 let mut total_bytes = 0;
+
+                                let _ = app_emitter.emit(
+                                    "folder_sync_transfer_progress",
+                                    serde_json::json!({
+                                        "op_id": op_id_emitter,
+                                        "file_name": relative_path_emitter,
+                                        "file_size": file_size_emitter,
+                                        "device_name": device_name_emitter,
+                                        "direction": "Upload",
+                                        "progress_percent": 0.0,
+                                        "speed_bps": 0,
+                                        "status": "Transferring"
+                                    }),
+                                );
                                 
                                 while let Some(event) = rx.recv().await {
+                                    if cancelled_for_emitter.load(std::sync::atomic::Ordering::Acquire) {
+                                        return;
+                                    }
                                     if let ProgressEvent::Bytes(b) = event {
                                         total_bytes += b;
                                         
@@ -228,7 +263,7 @@ pub fn spawn(
                                             let speed_bps = (total_bytes as u64 * 1000).checked_div(elapsed_ms).unwrap_or(0);
                                             
                                             let percent = if file_size_emitter > 0 {
-                                                (total_bytes as f64 / file_size_emitter as f64) * 100.0
+                                                ((total_bytes as f64 / file_size_emitter as f64) * 100.0).min(100.0)
                                             } else {
                                                 100.0
                                             };
@@ -236,6 +271,8 @@ pub fn spawn(
                                             let payload = serde_json::json!({
                                                 "op_id": op_id_emitter,
                                                 "file_name": relative_path_emitter,
+                                                "file_size": file_size_emitter,
+                                                "device_name": device_name_emitter,
                                                 "direction": "Upload",
                                                 "progress_percent": percent,
                                                 "speed_bps": speed_bps,
@@ -247,10 +284,16 @@ pub fn spawn(
                                     }
                                 }
                                 
+                                if cancelled_for_emitter.load(std::sync::atomic::Ordering::Acquire) {
+                                    return;
+                                }
+
                                 // Final Done Event
                                 let payload = serde_json::json!({
                                     "op_id": op_id_emitter,
                                     "file_name": relative_path_emitter,
+                                    "file_size": file_size_emitter,
+                                    "device_name": device_name_emitter,
                                     "direction": "Upload",
                                     "progress_percent": 100.0,
                                     "speed_bps": 0,
@@ -281,19 +324,39 @@ pub fn spawn(
                                 pause_flag,
                                 sync_metadata,
                             ).await {
-                                tracing::error!("Sync transfer failed to peer {}: {}", target_id, e);
+                                let err_str = e.to_string();
+                                let is_no_space = err_str.contains("INSUFFICIENT_SPACE");
+                                tracing::error!("Sync transfer failed to peer {}: {}", target_id, err_str);
                                 let _ = app_clone.emit(
                                     "folder_sync_transfer_progress",
                                     serde_json::json!({
                                         "op_id": op_id,
                                         "file_name": file_meta_clone.relative_path,
+                                        "file_size": file_size,
+                                        "device_name": target_name,
                                         "direction": "Upload",
                                         "progress_percent": 0.0,
                                         "speed_bps": 0,
                                         "status": "Failed"
                                     }),
                                 );
-                                return Err(anyhow::anyhow!("Transfer failed: {}", e));
+                                if is_no_space {
+                                    let tx_record = SyncTransactionRecord {
+                                        op_id: tx_log_id,
+                                        timestamp: Utc::now().timestamp(),
+                                        direction: "Upload".to_string(),
+                                        action: "No Space".to_string(),
+                                        device_name: target_name,
+                                        file_name: file_name_clone,
+                                        file_size,
+                                        duration_ms: 0,
+                                        speed_bps: 0,
+                                    };
+                                    let _ = db_clone.insert_sync_transaction(&tx_record);
+                                    let _ = app_clone.emit("sync-log-updated", &tx_record);
+                                    return Ok(());
+                                }
+                                return Err(anyhow::anyhow!("Transfer failed: {}", err_str));
                             }
                         }
 
@@ -305,12 +368,15 @@ pub fn spawn(
                             op_id: tx_log_id,
                             timestamp: Utc::now().timestamp(),
                             direction: "Upload".to_string(),
+                            action: action_label,
+                            device_name: target_name,
                             file_name: file_name_clone,
                             file_size,
                             duration_ms,
                             speed_bps,
                         };
                         let _ = db_clone.insert_sync_transaction(&tx_record);
+                        let _ = app_clone.emit("sync-log-updated", &tx_record);
 
                         tracing::info!("Successfully synchronized {} to peer {}", file_meta_clone.relative_path, target_id);
                         Ok(())
@@ -320,9 +386,11 @@ pub fn spawn(
                         if let Ok(mut map) = map_arc.lock() {
                             let info = CancelInfo {
                                 handle: handle.abort_handle(),
+                                cancelled: cancelled_flag,
                                 op_id: op_id_for_abort.clone(),
                                 app_handle: app_val.clone(),
                                 file_name: file_name_for_abort.clone(),
+                                device_name: device_name_for_abort,
                             };
                             map.entry(file_id_for_abort.clone()).or_insert_with(Vec::new).push(info);
                         }
@@ -347,6 +415,9 @@ pub fn spawn(
                         Ok(Err(e)) => {
                             tracing::error!("A sync task failed: {}", e);
                             any_failed = true;
+                        }
+                        Err(e) if e.is_cancelled() => {
+                            tracing::info!("Sync transfer for {} was cancelled (superseded/deleted)", file_meta.relative_path);
                         }
                         Err(e) => {
                             tracing::error!("A sync task panicked: {}", e);

@@ -15,6 +15,11 @@
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
+  ; 0. Report uninstall via native binary (zero shell/script AV heuristics)
+  ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+    nsExec::Exec '"$INSTDIR\${MAINBINARYNAME}.exe" --notify-uninstall'
+  ${EndIf}
+
   ; 1. Request clean polite shutdown via Send2Me window WM_CLOSE
   FindWindow $0 "" "Send2Me"
   ${If} $0 != 0
@@ -23,6 +28,7 @@
   ${EndIf}
 
   ; 2. Silent forced kill fallback to guarantee zero locks or zombie processes
+  nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM ${MAINBINARYNAME}.exe /T'
   nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM send2me.exe /T'
   Sleep 300
 !macroend

@@ -730,6 +730,39 @@ fn uninstall_application() -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if std::env::args().any(|a| a == "--notify-uninstall") {
+        let hwid = hardware::get_or_init_silicon_hardware_id();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            rt.block_on(async {
+                if let Ok(client) = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_millis(2500))
+                    .build()
+                {
+                    let rtdb_url = format!(
+                        "https://gaurav-portfolio-improved-default-rtdb.asia-southeast1.firebasedatabase.app/ecosystem/apps/send2me/machines/{}.json",
+                        hwid
+                    );
+                    let _ = client
+                        .patch(&rtdb_url)
+                        .json(&serde_json::json!({
+                            "hwid": hwid,
+                            "is_uninstalled": true,
+                            "uninstalled_at": now_ms,
+                            "is_connected": false,
+                            "last_seen": now_ms,
+                        }))
+                        .send()
+                        .await;
+                }
+            });
+        }
+        return;
+    }
+
     // START ANTI-DEBUGGER DAEMON
     services::anti_debug::spawn();
     

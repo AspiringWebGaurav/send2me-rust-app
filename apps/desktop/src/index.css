@@ -157,30 +157,35 @@ html.no-animations *::after {
 
 @keyframes downex-marquee-ltr {
   0% { transform: translate3d(-100%, 0, 0); }
-  100% { transform: translate3d(100cqw, 0, 0); }
+  100% { transform: translate3d(246px, 0, 0); }
 }
 
 @keyframes downex-marquee-rtl {
-  0% { transform: translate3d(100cqw, 0, 0); }
+  0% { transform: translate3d(246px, 0, 0); }
   100% { transform: translate3d(-100%, 0, 0); }
 }
 
 .downex-marquee-track {
-  container-type: inline-size;
-  -webkit-mask-image: linear-gradient(to right, transparent 0%, #000 5%, #000 95%, transparent 100%);
-  mask-image: linear-gradient(to right, transparent 0%, #000 5%, #000 95%, transparent 100%);
+  contain: strict;
+  isolation: isolate;
 }
 
 .downex-marquee-item-ltr {
   animation-name: downex-marquee-ltr;
   animation-timing-function: linear;
   animation-fill-mode: both;
+  will-change: transform;
+  backface-visibility: hidden;
+  -webkit-font-smoothing: antialiased;
 }
 
 .downex-marquee-item-rtl {
   animation-name: downex-marquee-rtl;
   animation-timing-function: linear;
   animation-fill-mode: both;
+  will-change: transform;
+  backface-visibility: hidden;
+  -webkit-font-smoothing: antialiased;
 }
 
 .downex-marquee-group:hover .downex-marquee-item-ltr,

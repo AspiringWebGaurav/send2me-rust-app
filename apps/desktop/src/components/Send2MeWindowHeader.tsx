@@ -151,12 +151,17 @@ export const Send2MeWindowHeader: React.FC = () => {
       hasRealPointerMoveRef.current = false;
       setIsCloseHovered(false);
       setIsMinimizeHovered(false);
+      setIsMarqueeHovered(false);
+      if (activeNoticesRef.current.length > 0) {
+        setPlayback((prev) => ({ ...prev, cycleKey: prev.cycleKey + 1 }));
+      }
     };
 
     const clearHoverOnly = () => {
       hasRealPointerMoveRef.current = false;
       setIsCloseHovered(false);
       setIsMinimizeHovered(false);
+      setIsMarqueeHovered(false);
     };
 
     const handleVisibilityChange = () => {
@@ -259,11 +264,19 @@ export const Send2MeWindowHeader: React.FC = () => {
               title={displayText}
               onMouseEnter={() => setIsMarqueeHovered(true)}
               onMouseLeave={() => setIsMarqueeHovered(false)}
-              className={`downex-marquee-group relative h-[20px] w-full max-w-[430px] px-1 rounded-full border backdrop-blur-md overflow-hidden flex items-center transition-all duration-300 ${
-                noticePulse ? 'ring-2 ring-emerald-500/45 dark:ring-emerald-400/45' : ''
+              className={`downex-marquee-group relative h-[24px] w-full max-w-[246px] px-1 rounded-full border overflow-hidden flex items-center transition-all duration-300 ${
+                noticePulse ? 'ring-1 ring-emerald-500/20 dark:ring-emerald-400/20' : ''
               } ${appearance.glassClass}`}
             >
               <div className="downex-marquee-track relative w-full h-full flex items-center overflow-hidden">
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-y-0 left-0 w-8 z-10 bg-gradient-to-r from-white/95 dark:from-zinc-950/95 to-transparent"
+                />
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-y-0 right-0 w-8 z-10 bg-gradient-to-l from-white/95 dark:from-zinc-950/95 to-transparent"
+                />
                 <div
                   key={`${currentNotice.id}-${cycleKey}`}
                   onAnimationEnd={() => handleMarqueeCycleEnd(cycleKey)}
@@ -271,20 +284,20 @@ export const Send2MeWindowHeader: React.FC = () => {
                     animationDuration: `${durationSec}s`,
                     animationIterationCount: 1,
                   }}
-                  className={`absolute inset-y-0 flex items-center whitespace-nowrap gap-1.5 font-mono-tabular text-[10px] leading-none font-medium tracking-[-0.01em] ${
+                  className={`absolute inset-y-0 flex items-center whitespace-nowrap gap-2 font-mono-tabular text-[11.25px] leading-none font-normal tracking-[-0.01em] antialiased text-zinc-800 dark:text-zinc-200 ${
                     currentNotice.direction === 'rtl'
                       ? 'downex-marquee-item-rtl'
                       : 'downex-marquee-item-ltr'
                   }`}
                 >
                   <span
-                    className={`inline-flex items-center justify-center h-[13px] px-1.5 rounded-full border text-[8.5px] font-bold uppercase tracking-[0.06em] leading-none shrink-0 ${appearance.badgeClass}`}
+                    className={`inline-flex items-center justify-center h-[16px] px-1.5 rounded-full border text-[8.5px] font-semibold uppercase tracking-[0.07em] leading-none shrink-0 ${appearance.badgeClass}`}
                   >
                     {appearance.label}
                   </span>
-                  <span className="inline-flex items-center h-[13px] leading-none">{displayText}</span>
+                  <span className="inline-flex items-center leading-none">{displayText}</span>
                   {countdownText && countdownText !== 'expired' && (
-                    <span className="inline-flex items-center h-[13px] font-mono-tabular text-[9.5px] font-semibold leading-none opacity-80">
+                    <span className="inline-flex items-center font-mono-tabular text-[9.5px] font-normal leading-none opacity-75">
                       ({countdownText})
                     </span>
                   )}

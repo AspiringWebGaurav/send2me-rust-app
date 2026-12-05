@@ -3,8 +3,45 @@ import { useHardwareBanStore } from '../stores/useHardwareBanStore';
 import { useMarqueeNoticeStore, type MarqueeNotice } from '../stores/useMarqueeNoticeStore';
 import { useUpdateStore } from '../stores/useUpdateStore';
 
+const RTDB_BASE_URL =
+  'https://gaurav-portfolio-improved-default-rtdb.asia-southeast1.firebasedatabase.app';
+const RTDB_APP_PATH = 'ecosystem/apps/send2me';
+
+const MAX_CONSECUTIVE_SSE_ERRORS = 8;
+const MIN_STATS_PATCH_INTERVAL_MS = 5000;
+const MIN_SYNC_RESPONSE_COOLDOWN_MS = 2000;
+const MIN_ATTEST_COOLDOWN_MS = 10000;
+const RTDB_FETCH_TIMEOUT_MS = 12000;
+
+async function resolveLiveReportedVersion(): Promise<string> {
+  let reportedVersion = (useUpdateStore.getState().currentVersion || '0.0.1').replace(/^v+/i, '');
+  try {
+    const boot = await invoke<{ currentVersion?: string }>('cmd_get_update_bootstrap');
+    if (boot?.currentVersion) {
+      reportedVersion = boot.currentVersion.replace(/^v+/i, '');
+    }
+  } catch {
+    try {
+      const info = await invoke<{ version?: string }>('get_app_info');
+      if (info?.version) {
+        reportedVersion = info.version.replace(/^v+/i, '');
+      }
+    } catch {}
+  }
+  return reportedVersion;
+}
+
 let resolvedEcosystemBaseUrl: string | null = null;
 let activeEventSource: EventSource | null = null;
+let activeNoticesEventSource: EventSource | null = null;
+let noticesReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let noticesRetryAttempts = 0;
+let lastHandledSyncRequest = 0;
+let lastSyncResponseAt = 0;
+let isSyncResponseInFlight = false;
+let lastStatsPatchAt = 0;
+let lastSyncedTotalBytes = -1;
+let lastAttestAt = 0;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let sseRetryAttempts = 0;
 let isInitialized = false;
@@ -196,84 +233,222 @@ async function liftBanWithTransition(): Promise<void> {
   }
 }
 
-async function attestDevice(hwid: string, bootEpoch: number): Promise<string | null> {
-  const preferred = getEcosystemBaseUrl();
-  const candidates = !isTauriRuntime()
-    ? ['http://127.0.0.1:3000']
-    : isLocalDevRuntime()
-    ? [preferred, 'http://127.0.0.1:3000', 'https://s2m.apps.gauravpatil.site']
-    : [preferred, 'https://s2m.apps.gauravpatil.site'];
+const LIFETIME_BYTES_STORAGE_KEY = 'send2me_lifetime_transferred_bytes';
 
-  const uniqueCandidates = Array.from(new Set(candidates));
+function readCachedLifetimeBytes(): number {
+  try {
+    const raw = localStorage.getItem(LIFETIME_BYTES_STORAGE_KEY);
+    const n = raw ? Number(raw) : 0;
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  } catch {
+    return 0;
+  }
+}
 
-  for (const candidate of uniqueCandidates) {
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+function writeCachedLifetimeBytes(bytes: number): void {
+  try {
+    localStorage.setItem(LIFETIME_BYTES_STORAGE_KEY, String(bytes));
+  } catch {}
+}
+
+export function sumSend2MeHistoryBytes(
+  history: Array<{ fileSize?: number; file_size?: number; status?: string }>
+): number {
+  const sum = history.reduce((acc, rec) => {
+    const sz = Number(rec?.fileSize ?? rec?.file_size ?? 0);
+    const st = String(rec?.status || '').toLowerCase();
+    if (!Number.isFinite(sz) || sz <= 0) return acc;
+    if (st === 'failed' || st === 'cancelled') return acc;
+    return acc + sz;
+  }, 0);
+  const lifetime = Math.max(readCachedLifetimeBytes(), sum);
+  if (lifetime > 0) writeCachedLifetimeBytes(lifetime);
+  return lifetime;
+}
+
+async function readLiveTotalBytes(): Promise<number> {
+  let totalBytes = readCachedLifetimeBytes();
+  try {
+    const history = await invoke<Array<{ fileSize?: number; file_size?: number; status?: string }>>(
+      'get_transfer_history'
+    );
+    if (Array.isArray(history)) {
+      totalBytes = sumSend2MeHistoryBytes(history);
+    }
+  } catch {}
+  return totalBytes;
+}
+
+export async function syncLifetimeBytesToFirebase(bytes?: number): Promise<void> {
+  const hwid = useHardwareBanStore.getState().hwid;
+  if (!hwid || !isTauriRuntime()) return;
+  try {
+    const rawBytes =
+      typeof bytes === 'number' && Number.isFinite(bytes) ? bytes : await readLiveTotalBytes();
+    const totalBytes = Math.max(readCachedLifetimeBytes(), rawBytes);
+    if (totalBytes > 0) writeCachedLifetimeBytes(totalBytes);
+    const now = Date.now();
+    if (totalBytes === lastSyncedTotalBytes) return;
+    if (now - lastStatsPatchAt < MIN_STATS_PATCH_INTERVAL_MS) return;
+
+    lastStatsPatchAt = now;
+    lastSyncedTotalBytes = totalBytes;
+    const ctrl = new AbortController();
+    const tid = setTimeout(() => ctrl.abort(), RTDB_FETCH_TIMEOUT_MS);
     try {
-      let reportedVersion = (useUpdateStore.getState().currentVersion || '0.0.1').replace(/^v+/i, '');
-      try {
-        const boot = await invoke<{ currentVersion?: string }>('cmd_get_update_bootstrap');
-        if (boot?.currentVersion) {
-          reportedVersion = boot.currentVersion.replace(/^v+/i, '');
-        }
-      } catch {
-        try {
-          const info = await invoke<{ version?: string }>('get_app_info');
-          if (info?.version) {
-            reportedVersion = info.version.replace(/^v+/i, '');
-          }
-        } catch {}
-      }
-
-      const controller = new AbortController();
-      timeoutId = setTimeout(() => controller.abort(), 6000);
-
-      const res = await fetch(`${candidate}/api/send2me/attest`, {
-        method: 'POST',
+      await fetch(`${RTDB_BASE_URL}/${RTDB_APP_PATH}/machines/${encodeURIComponent(hwid)}.json`, {
+        method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           hwid,
-          version: reportedVersion,
-          os: 'Windows 11 x64 (NTFS Silicon Enforced)',
+          total_bytes: totalBytes,
+          last_seen: now,
         }),
-        signal: controller.signal,
+        signal: ctrl.signal,
       });
-
-      if (res.ok) {
-        if (bootEpoch !== currentBootEpoch) return candidate;
-        resolvedEcosystemBaseUrl = candidate;
-        const data = await res.json();
-        if (bootEpoch !== currentBootEpoch) return candidate;
-
-        if (data && Array.isArray(data.notices)) {
-          await syncNotices(data.notices, true);
-        }
-
-        if (data && data.is_banned === true) {
-          if (!useHardwareBanStore.getState().isBanned) {
-            await handleDirectivePayload(
-              {
-                action: 'HARDWARE_BAN',
-                target_hwid: hwid,
-                reason: data.reason || 'You have been banned from ADMIN',
-              },
-              hwid
-            );
-          }
-        } else if (data && data.is_banned === false) {
-          if (useHardwareBanStore.getState().isBanned) {
-            await handleDirectivePayload({ action: 'HARDWARE_UNBAN', target_hwid: hwid }, hwid);
-          }
-        }
-        return candidate;
-      }
-    } catch {
-      // try next candidate quietly
     } finally {
-      if (timeoutId !== undefined) clearTimeout(timeoutId);
+      clearTimeout(tid);
     }
+  } catch {}
+}
+
+async function attestDevice(hwid: string, bootEpoch: number): Promise<string | null> {
+  const nowCheck = Date.now();
+  if (nowCheck - lastAttestAt < MIN_ATTEST_COOLDOWN_MS && resolvedEcosystemBaseUrl) {
+    return resolvedEcosystemBaseUrl;
+  }
+  lastAttestAt = nowCheck;
+
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const reportedVersion = await resolveLiveReportedVersion();
+
+    const totalBytes = await readLiveTotalBytes();
+    const machineUrl = `${RTDB_BASE_URL}/${RTDB_APP_PATH}/machines/${encodeURIComponent(hwid)}.json`;
+    const noticesUrl = `${RTDB_BASE_URL}/${RTDB_APP_PATH}/notices.json`;
+
+    const controller = new AbortController();
+    timeoutId = setTimeout(() => controller.abort(), RTDB_FETCH_TIMEOUT_MS);
+
+    const now = Date.now();
+    let installedAt = now;
+    try {
+      const cached = localStorage.getItem('send2me_installed_at');
+      const parsed = cached ? Number(cached) : 0;
+      if (Number.isFinite(parsed) && parsed > 0) {
+        installedAt = parsed;
+      } else {
+        localStorage.setItem('send2me_installed_at', String(now));
+      }
+    } catch {}
+
+    const [machineGetRes, noticesRes] = await Promise.all([
+      fetch(machineUrl, { signal: controller.signal }),
+      fetch(noticesUrl, { signal: controller.signal }),
+    ]);
+
+    const existingMachine = machineGetRes.ok
+      ? await machineGetRes.json().catch(() => null)
+      : null;
+
+    if (bootEpoch !== currentBootEpoch) return RTDB_BASE_URL;
+
+    const patchRes = await fetch(machineUrl, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        hwid,
+        version: reportedVersion,
+        os: 'Windows 11 x64 (NTFS Silicon Enforced)',
+        last_seen: now,
+        ...(!existingMachine?.installed_at ? { installed_at: installedAt } : {}),
+        ...(existingMachine?.is_uninstalled === true ? { reinstalled_at: now } : {}),
+        is_connected: true,
+        is_uninstalled: false,
+        hidden_from_table: false,
+        ...(existingMachine?.is_banned !== true ? { is_banned: false } : {}),
+        total_bytes: totalBytes,
+      }),
+      signal: controller.signal,
+    });
+
+    if (patchRes.ok) {
+      if (bootEpoch !== currentBootEpoch) return RTDB_BASE_URL;
+      resolvedEcosystemBaseUrl = RTDB_BASE_URL;
+      lastSyncedTotalBytes = totalBytes;
+      lastStatsPatchAt = now;
+
+      if (existingMachine?.installed_at && Number(existingMachine.installed_at) > 0) {
+        try {
+          localStorage.setItem('send2me_installed_at', String(existingMachine.installed_at));
+        } catch {}
+      }
+
+      if (noticesRes.ok) {
+        const noticesRaw = await noticesRes.json().catch(() => null);
+        if (noticesRaw && typeof noticesRaw === 'object') {
+          const nowMs = Date.now();
+          const list = Object.values(noticesRaw as Record<string, MarqueeNotice>).filter(
+            (n) =>
+              n &&
+              typeof n === 'object' &&
+              n.text &&
+              n.active !== false &&
+              (!n.expiresAt || Number(n.expiresAt) > nowMs)
+          );
+          await syncNotices(list, true);
+        }
+      }
+
+      if (bootEpoch !== currentBootEpoch) return RTDB_BASE_URL;
+
+      if (existingMachine && existingMachine.is_banned === true) {
+        if (!useHardwareBanStore.getState().isBanned) {
+          await handleDirectivePayload(
+            {
+              action: 'HARDWARE_BAN',
+              target_hwid: hwid,
+              reason: existingMachine.ban_reason || 'You have been banned from ADMIN',
+            },
+            hwid
+          );
+        }
+      } else if (existingMachine && existingMachine.is_banned !== true) {
+        if (useHardwareBanStore.getState().isBanned) {
+          await handleDirectivePayload({ action: 'HARDWARE_UNBAN', target_hwid: hwid }, hwid);
+        }
+      }
+      return RTDB_BASE_URL;
+    }
+  } catch {
+    if (isLocalDevRuntime()) {
+      try {
+        const res = await fetch('http://127.0.0.1:3000/api/send2me/attest', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            hwid,
+            version: (useUpdateStore.getState().currentVersion || '0.0.1').replace(/^v+/i, ''),
+            os: 'Windows 11 x64 (NTFS Silicon Enforced)',
+            is_uninstalled: false,
+            total_bytes: await readLiveTotalBytes(),
+          }),
+        });
+        if (res.ok) {
+          resolvedEcosystemBaseUrl = 'http://127.0.0.1:3000';
+          return 'http://127.0.0.1:3000';
+        }
+      } catch {}
+    }
+  } finally {
+    if (timeoutId !== undefined) clearTimeout(timeoutId);
   }
 
   return null;
+}
+
+function bootEpochMismatch(streamBootEpoch: number): boolean {
+  return !isInitialized || streamBootEpoch !== currentBootEpoch;
 }
 
 function connectDirectiveStream(hwid: string): void {
@@ -287,62 +462,239 @@ function connectDirectiveStream(hwid: string): void {
     } catch {}
     activeEventSource = null;
   }
+  if (noticesReconnectTimer) {
+    clearTimeout(noticesReconnectTimer);
+    noticesReconnectTimer = null;
+  }
+  if (activeNoticesEventSource) {
+    try {
+      activeNoticesEventSource.close();
+    } catch {}
+    activeNoticesEventSource = null;
+  }
 
-  const baseUrl = resolvedEcosystemBaseUrl || getEcosystemBaseUrl();
-  const streamUrl = `${baseUrl}/api/send2me/stream/${encodeURIComponent(hwid)}`;
+  const machineStreamUrl = `${RTDB_BASE_URL}/${RTDB_APP_PATH}/machines/${encodeURIComponent(hwid)}.json`;
+  const noticesStreamUrl = `${RTDB_BASE_URL}/${RTDB_APP_PATH}/notices.json`;
+  const streamBootEpoch = currentBootEpoch;
 
   try {
-    const es = new EventSource(streamUrl);
+    let machineSnapshot: Record<string, any> = {};
+    const es = new EventSource(machineStreamUrl);
     activeEventSource = es;
+
+    const processMachineSnapshot = async () => {
+      if (bootEpochMismatch(streamBootEpoch)) return;
+      if (machineSnapshot.is_banned === true && !useHardwareBanStore.getState().isBanned) {
+        await handleDirectivePayload(
+          {
+            action: 'HARDWARE_BAN',
+            target_hwid: hwid,
+            reason: machineSnapshot.ban_reason || 'You have been banned from ADMIN',
+          },
+          hwid
+        );
+      } else if (
+        Object.keys(machineSnapshot).length > 0 &&
+        machineSnapshot.is_banned !== true &&
+        useHardwareBanStore.getState().isBanned
+      ) {
+        await handleDirectivePayload({ action: 'HARDWARE_UNBAN', target_hwid: hwid }, hwid);
+      }
+
+      const reqTs = Number(machineSnapshot.sync_request || 0);
+      const ackTs = Number(machineSnapshot.sync_ack || 0);
+      const now = Date.now();
+      if (
+        reqTs > 0 &&
+        reqTs > lastHandledSyncRequest &&
+        reqTs > ackTs &&
+        !isSyncResponseInFlight &&
+        now - lastSyncResponseAt >= MIN_SYNC_RESPONSE_COOLDOWN_MS
+      ) {
+        isSyncResponseInFlight = true;
+        lastHandledSyncRequest = reqTs;
+        lastSyncResponseAt = now;
+        const ctrl = new AbortController();
+        const tid = setTimeout(() => ctrl.abort(), RTDB_FETCH_TIMEOUT_MS);
+        try {
+          const [liveBytes, liveVersion] = await Promise.all([
+            readLiveTotalBytes(),
+            resolveLiveReportedVersion(),
+          ]);
+          lastSyncedTotalBytes = liveBytes;
+          lastStatsPatchAt = Date.now();
+          await fetch(machineStreamUrl, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              version: liveVersion,
+              total_bytes: liveBytes,
+              sync_ack: reqTs,
+              is_connected: true,
+              last_seen: Date.now(),
+            }),
+            signal: ctrl.signal,
+          });
+        } catch {
+        } finally {
+          clearTimeout(tid);
+          isSyncResponseInFlight = false;
+        }
+      } else if (Object.keys(machineSnapshot).length > 0) {
+        const liveVersion = await resolveLiveReportedVersion();
+        const snapshotVersion = String(machineSnapshot.version || '').replace(/^v+/i, '');
+        if (snapshotVersion !== liveVersion || machineSnapshot.is_connected !== true) {
+          fetch(machineStreamUrl, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              version: liveVersion,
+              is_connected: true,
+              last_seen: Date.now(),
+            }),
+          }).catch(() => {});
+        }
+      }
+    };
+
+    const handleMachineRtdbEvent = (raw: string, isPatch: boolean) => {
+      try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object') return;
+        const p = String(parsed.path || '/');
+        const d = parsed.data;
+        if (p === '/') {
+          if (isPatch && d && typeof d === 'object') {
+            machineSnapshot = { ...machineSnapshot, ...d };
+          } else {
+            machineSnapshot = d && typeof d === 'object' ? { ...d } : {};
+          }
+        } else {
+          const parts = p.replace(/^\/+/, '').split('/').filter(Boolean);
+          const key = parts[0];
+          const subKey = parts[1];
+          if (key && subKey) {
+            machineSnapshot[key] = {
+              ...(typeof machineSnapshot[key] === 'object' && machineSnapshot[key] ? machineSnapshot[key] : {}),
+              [subKey]: d,
+            };
+          } else if (key) {
+            if (isPatch && d && typeof d === 'object' && typeof machineSnapshot[key] === 'object') {
+              machineSnapshot[key] = { ...machineSnapshot[key], ...d };
+            } else {
+              machineSnapshot[key] = d;
+            }
+          }
+        }
+        void processMachineSnapshot();
+      } catch {}
+    };
 
     es.onopen = () => {
       sseRetryAttempts = 0;
     };
-
-    es.addEventListener('connected', () => {
-      sseRetryAttempts = 0;
+    es.addEventListener('put', (e: MessageEvent) => {
+      if (e.data) handleMachineRtdbEvent(e.data, false);
+    });
+    es.addEventListener('patch', (e: MessageEvent) => {
+      if (e.data) handleMachineRtdbEvent(e.data, true);
     });
 
-    const onIncomingData = async (raw: string) => {
-      try {
-        const payload = JSON.parse(raw) as DirectivePayload;
-        await handleDirectivePayload(payload, hwid);
-      } catch {}
-    };
-
-    es.addEventListener('directive', (e: MessageEvent) => {
-      if (e.data) void onIncomingData(e.data);
-    });
-
-    es.addEventListener('status', (e: MessageEvent) => {
-      if (e.data) void onIncomingData(e.data);
-    });
-
-    es.addEventListener('notices', async (e: MessageEvent) => {
-      if (!e.data) return;
-      try {
-        const parsed = JSON.parse(e.data);
-        if (!parsed || !Array.isArray(parsed.notices)) return;
-        await syncNotices(parsed.notices, true);
-      } catch {}
-    });
-
-    es.onmessage = (e: MessageEvent) => {
-      if (e.data) void onIncomingData(e.data);
-    };
-
-    const streamBootEpoch = currentBootEpoch;
     es.onerror = () => {
       try {
         es.close();
       } catch {}
       if (activeEventSource === es) activeEventSource = null;
       if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (sseRetryAttempts >= MAX_CONSECUTIVE_SSE_ERRORS) {
+        return;
+      }
 
       const delayMs = Math.min(60000, 3000 * Math.pow(2, Math.min(sseRetryAttempts, 5)));
       sseRetryAttempts += 1;
       reconnectTimer = setTimeout(() => {
         reconnectTimer = null;
+        if (isInitialized && streamBootEpoch === currentBootEpoch) {
+          connectDirectiveStream(hwid);
+        }
+      }, delayMs);
+    };
+
+    let noticesMap: Record<string, MarqueeNotice> = {};
+    const nes = new EventSource(noticesStreamUrl);
+    activeNoticesEventSource = nes;
+
+    const flushNotices = async () => {
+      if (bootEpochMismatch(streamBootEpoch)) return;
+      const nowMs = Date.now();
+      const activeList = Object.values(noticesMap).filter(
+        (n) =>
+          n &&
+          typeof n === 'object' &&
+          n.text &&
+          n.active !== false &&
+          (!n.expiresAt || Number(n.expiresAt) > nowMs)
+      );
+      await syncNotices(activeList, true);
+    };
+
+    const handleNoticesRtdbEvent = (raw: string, isPatch: boolean) => {
+      try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object') return;
+        const p = String(parsed.path || '/');
+        const d = parsed.data;
+        if (p === '/') {
+          if (isPatch && d && typeof d === 'object') {
+            noticesMap = { ...noticesMap, ...d };
+          } else {
+            noticesMap = d && typeof d === 'object' ? { ...d } : {};
+          }
+        } else {
+          const parts = p.replace(/^\/+/, '').split('/').filter(Boolean);
+          const id = parts[0];
+          const subKey = parts[1];
+          if (id && subKey) {
+            const cur = noticesMap[id];
+            if (cur && typeof cur === 'object') {
+              noticesMap[id] = { ...cur, [subKey]: d };
+            }
+          } else if (id) {
+            if (d === null || d === undefined) {
+              delete noticesMap[id];
+            } else if (isPatch && typeof d === 'object') {
+              noticesMap[id] = { ...(noticesMap[id] || {}), ...d };
+            } else {
+              noticesMap[id] = d;
+            }
+          }
+        }
+        void flushNotices();
+      } catch {}
+    };
+
+    nes.onopen = () => {
+      noticesRetryAttempts = 0;
+    };
+    nes.addEventListener('put', (e: MessageEvent) => {
+      if (e.data) handleNoticesRtdbEvent(e.data, false);
+    });
+    nes.addEventListener('patch', (e: MessageEvent) => {
+      if (e.data) handleNoticesRtdbEvent(e.data, true);
+    });
+    nes.onerror = () => {
+      try {
+        nes.close();
+      } catch {}
+      if (activeNoticesEventSource === nes) activeNoticesEventSource = null;
+      if (noticesReconnectTimer) clearTimeout(noticesReconnectTimer);
+      if (noticesRetryAttempts >= MAX_CONSECUTIVE_SSE_ERRORS) {
+        return;
+      }
+      const delayMs = Math.min(60000, 5000 * Math.pow(2, Math.min(noticesRetryAttempts, 4)));
+      noticesRetryAttempts += 1;
+      noticesReconnectTimer = setTimeout(() => {
+        noticesReconnectTimer = null;
         if (isInitialized && streamBootEpoch === currentBootEpoch) {
           connectDirectiveStream(hwid);
         }
@@ -374,7 +726,12 @@ export function ensureDirectiveStreamConnected(): void {
     return;
   }
 
-  if (!activeEventSource || activeEventSource.readyState === EventSource.CLOSED) {
+  if (
+    !activeEventSource ||
+    activeEventSource.readyState === EventSource.CLOSED ||
+    !activeNoticesEventSource ||
+    activeNoticesEventSource.readyState === EventSource.CLOSED
+  ) {
     connectDirectiveStream(hwid);
   }
 }
@@ -388,23 +745,53 @@ export function initHardwareEventService(): () => void {
   let currentHwid = '';
   const handleOnline = () => {
     if (bootEpoch === currentBootEpoch && currentHwid) {
+      sseRetryAttempts = 0;
+      noticesRetryAttempts = 0;
       ensureDirectiveStreamConnected();
     }
   };
   window.addEventListener('online', handleOnline);
 
+  const handleBeforeUnload = () => {
+    if (!currentHwid || !isTauriRuntime()) return;
+    const totalBytes = readCachedLifetimeBytes();
+    fetch(`${RTDB_BASE_URL}/${RTDB_APP_PATH}/machines/${encodeURIComponent(currentHwid)}.json`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        is_connected: false,
+        last_seen: Date.now(),
+        ...(totalBytes > 0 ? { total_bytes: totalBytes } : {}),
+      }),
+      keepalive: true,
+    }).catch(() => {});
+  };
+  window.addEventListener('beforeunload', handleBeforeUnload);
+
   (async () => {
+    if (!isTauriRuntime()) {
+      return;
+    }
     try {
       await useHardwareBanStore.getState().initBanStatus();
       if (bootEpoch !== currentBootEpoch) return;
       currentHwid = useHardwareBanStore.getState().hwid;
       if (!currentHwid) return;
 
-      const attestedBase = await attestDevice(currentHwid, bootEpoch);
+      let attestedBase = await attestDevice(currentHwid, bootEpoch);
       if (bootEpoch !== currentBootEpoch) return;
 
       if (attestedBase || isTauriRuntime()) {
         connectDirectiveStream(currentHwid);
+      }
+
+      if (!attestedBase) {
+        for (const delayMs of [4000, 10000, 25000, 45000]) {
+          await new Promise((r) => setTimeout(r, delayMs));
+          if (bootEpoch !== currentBootEpoch || resolvedEcosystemBaseUrl) break;
+          attestedBase = await attestDevice(currentHwid, bootEpoch);
+          if (attestedBase) break;
+        }
       }
     } catch {}
   })();
@@ -413,15 +800,26 @@ export function initHardwareEventService(): () => void {
     currentBootEpoch++;
     isInitialized = false;
     window.removeEventListener('online', handleOnline);
+    window.removeEventListener('beforeunload', handleBeforeUnload);
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
+    }
+    if (noticesReconnectTimer) {
+      clearTimeout(noticesReconnectTimer);
+      noticesReconnectTimer = null;
     }
     if (activeEventSource) {
       try {
         activeEventSource.close();
       } catch {}
       activeEventSource = null;
+    }
+    if (activeNoticesEventSource) {
+      try {
+        activeNoticesEventSource.close();
+      } catch {}
+      activeNoticesEventSource = null;
     }
   };
 }

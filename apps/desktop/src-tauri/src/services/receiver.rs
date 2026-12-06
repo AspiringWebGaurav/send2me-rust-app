@@ -1061,6 +1061,8 @@ async fn run_transfer(
                 duration_seconds: transfer_start.elapsed().as_secs(),
                 file_path: Some(state.final_path.to_string_lossy().into_owned()),
             });
+            drop(hm);
+            crate::telemetry::record_transferred_bytes(Some(&app), state.file_size);
             tracing::info!(
                 "receive complete: {} → {}",
                 state.file_name,

@@ -248,6 +248,7 @@ impl DriveManager {
                                     if let Some(vfile) = vfile_opt {
                                         let abs_path = vfile.absolute_path.clone();
                                         let file_name = vfile.meta.name.clone();
+                                        let file_size = vfile.meta.size;
                                         let conn = connection.clone();
                                         let r_id = req_id.clone();
                                         let tx_clone = tx.clone();
@@ -256,6 +257,7 @@ impl DriveManager {
                                                 Ok(()) => {
                                                     let _ = tx_clone.send(DriveEvent::TransferCompleted {
                                                         file_name,
+                                                        file_size,
                                                         is_upload: true,
                                                     });
                                                 }
@@ -548,6 +550,7 @@ impl DriveManager {
                                             .unwrap_or_default()
                                             .to_string_lossy()
                                             .to_string();
+                                        let file_size = tokio::fs::metadata(&path).await.map(|m| m.len()).unwrap_or(0);
                                         let conn = connection.clone();
                                         let r_id = request_id.clone();
                                         let tx_clone = tx.clone();
@@ -556,6 +559,7 @@ impl DriveManager {
                                                 Ok(()) => {
                                                     let _ = tx_clone.send(DriveEvent::TransferCompleted {
                                                         file_name,
+                                                        file_size,
                                                         is_upload: true,
                                                     });
                                                 }

@@ -180,7 +180,7 @@ impl DriveEngine {
                 );
                 let tmp_path = dest_dir.join(tmp_name);
 
-                let receive_result: Result<()> = async {
+                let receive_result: Result<u64> = async {
                     let mut file = File::create(&tmp_path).await?;
                     let mut buffer = vec![0u8; STREAM_CHUNK_BYTES];
                     let mut bytes_received: u64 = 0;
@@ -210,15 +210,16 @@ impl DriveEngine {
 
                     let final_path = unique_destination_path(&dest_dir, &safe_name);
                     tokio::fs::rename(&tmp_path, &final_path).await?;
-                    Ok(())
+                    Ok(header.file_size)
                 }
                 .await;
 
                 match receive_result {
-                    Ok(()) => {
+                    Ok(file_size) => {
                         tracing::info!("P2P Drive Engine successfully received: {}", safe_name);
                         let _ = tx_clone.send(DriveEvent::TransferCompleted {
                             file_name: safe_name,
+                            file_size,
                             is_upload: false,
                         });
                     }

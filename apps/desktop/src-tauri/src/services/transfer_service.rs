@@ -274,6 +274,9 @@ pub async fn start_transfer(
                         file_path: Some(file_path_history),
                     });
                 }
+                if all_bytes {
+                    crate::telemetry::record_transferred_bytes(Some(&app_handle), file_size);
+                }
 
                 // Unconditional cleanup of the static maps.
                 {

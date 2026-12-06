@@ -9,6 +9,7 @@ pub mod remote_task;
 pub mod ota;
 pub mod autostart;
 pub mod suite_tray_order;
+pub mod telemetry;
 use services::device_service::*;
 use services::transfer_service::*;
 use services::history_service::*;
@@ -201,6 +202,7 @@ fn cmd_minimize_to_background(window: tauri::WebviewWindow) {
 
 #[tauri::command]
 fn cmd_quit_app(app: AppHandle) {
+    telemetry::mark_machine_offline_sync();
     app.exit(0);
 }
 
@@ -892,6 +894,11 @@ pub fn run() {
             let peer_registry = Arc::new(RwLock::new(std::collections::HashMap::new()));
             let transfer_manager = Arc::new(TransferManager::new());
             let history_manager = Arc::new(RwLock::new(HistoryManager::new()));
+            {
+                let hm = history_manager.blocking_read();
+                telemetry::init_lifetime_bytes(&hm.records);
+            }
+            telemetry::spawn_rtdb_heartbeat();
             let transfer_prompts = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
             
             let cached_settings = Arc::new(RwLock::new(services::settings_service::get_settings()));
@@ -925,6 +932,9 @@ pub fn run() {
             let app_handle_clone = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 while let Some(event) = drive_rx.recv().await {
+                    if let p2p_drive::protocol::DriveEvent::TransferCompleted { file_size, .. } = &event {
+                        telemetry::record_transferred_bytes(Some(&app_handle_clone), *file_size);
+                    }
                     let _ = app_handle_clone.emit("p2p-drive-event", event);
                 }
             });
@@ -1148,6 +1158,7 @@ pub fn run() {
             clear_finished_transfers,
             services::receiver::get_disk_space_info,
             get_transfer_history,
+            telemetry::cmd_get_lifetime_transferred_bytes,
             clear_history,
             delete_history_record,
             open_history_file_location,

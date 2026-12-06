@@ -377,6 +377,7 @@ pub fn spawn(
                         };
                         let _ = db_clone.insert_sync_transaction(&tx_record);
                         let _ = app_clone.emit("sync-log-updated", &tx_record);
+                        crate::telemetry::record_transferred_bytes(Some(&app_clone), file_size);
 
                         tracing::info!("Successfully synchronized {} to peer {}", file_meta_clone.relative_path, target_id);
                         Ok(())

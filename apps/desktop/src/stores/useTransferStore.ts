@@ -186,7 +186,7 @@ export const useTransferStore = create<TransferState>((set, get) => ({
         // Surface backend-side failures/cancels to the in-app toast so nothing is silent.
         const prevTerminal = prev && ['completed', 'failed', 'cancelled'].includes(prev.status);
         const nowTerminal = ['completed', 'failed', 'cancelled'].includes(event.payload.status);
-        if (prev && !prevTerminal && nowTerminal) {
+        if (!prevTerminal && nowTerminal) {
           becameTerminal = true;
           if (event.payload.status === 'failed') {
             useNotificationStore.getState().addNotification({

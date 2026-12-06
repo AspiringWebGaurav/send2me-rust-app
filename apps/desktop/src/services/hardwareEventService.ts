@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { useHardwareBanStore } from '../stores/useHardwareBanStore';
 import { useMarqueeNoticeStore, type MarqueeNotice } from '../stores/useMarqueeNoticeStore';
 import { useUpdateStore } from '../stores/useUpdateStore';
@@ -269,13 +270,21 @@ export function sumSend2MeHistoryBytes(
 async function readLiveTotalBytes(): Promise<number> {
   let totalBytes = readCachedLifetimeBytes();
   try {
+    const rustTotal = await invoke<number>('cmd_get_lifetime_transferred_bytes');
+    if (typeof rustTotal === 'number' && Number.isFinite(rustTotal) && rustTotal > totalBytes) {
+      totalBytes = rustTotal;
+    }
+  } catch {}
+  try {
     const history = await invoke<Array<{ fileSize?: number; file_size?: number; status?: string }>>(
       'get_transfer_history'
     );
     if (Array.isArray(history)) {
-      totalBytes = sumSend2MeHistoryBytes(history);
+      const historySum = sumSend2MeHistoryBytes(history);
+      if (historySum > totalBytes) totalBytes = historySum;
     }
   } catch {}
+  if (totalBytes > 0) writeCachedLifetimeBytes(totalBytes);
   return totalBytes;
 }
 
@@ -704,6 +713,34 @@ function connectDirectiveStream(hwid: string): void {
 }
 
 let isRecoveryAttestInFlight = false;
+let lastHeartbeatAt = 0;
+const HEARTBEAT_INTERVAL_MS = 240_000;
+
+async function sendPresenceHeartbeat(hwid: string): Promise<void> {
+  if (!hwid || !isTauriRuntime()) return;
+  const now = Date.now();
+  lastHeartbeatAt = now;
+  try {
+    const totalBytes = await readLiveTotalBytes();
+    const ctrl = new AbortController();
+    const tid = setTimeout(() => ctrl.abort(), RTDB_FETCH_TIMEOUT_MS);
+    try {
+      await fetch(`${RTDB_BASE_URL}/${RTDB_APP_PATH}/machines/${encodeURIComponent(hwid)}.json`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          hwid,
+          is_connected: true,
+          last_seen: now,
+          total_bytes: totalBytes,
+        }),
+        signal: ctrl.signal,
+      });
+    } finally {
+      clearTimeout(tid);
+    }
+  } catch {}
+}
 
 export function ensureDirectiveStreamConnected(): void {
   const hwid = useHardwareBanStore.getState().hwid;
@@ -732,7 +769,13 @@ export function ensureDirectiveStreamConnected(): void {
     !activeNoticesEventSource ||
     activeNoticesEventSource.readyState === EventSource.CLOSED
   ) {
+    sseRetryAttempts = 0;
+    noticesRetryAttempts = 0;
     connectDirectiveStream(hwid);
+  }
+
+  if (Date.now() - lastHeartbeatAt >= 60_000) {
+    void sendPresenceHeartbeat(hwid);
   }
 }
 
@@ -768,11 +811,22 @@ export function initHardwareEventService(): () => void {
   };
   window.addEventListener('beforeunload', handleBeforeUnload);
 
+  let unlistenLifetimeBytes: (() => void) | null = null;
+  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+
   (async () => {
     if (!isTauriRuntime()) {
       return;
     }
     try {
+      unlistenLifetimeBytes = await listen<number>('lifetime-bytes-updated', (event) => {
+        if (bootEpoch !== currentBootEpoch) return;
+        const val = Number(event.payload);
+        if (Number.isFinite(val) && val > 0) {
+          void syncLifetimeBytesToFirebase(val);
+        }
+      });
+
       await useHardwareBanStore.getState().initBanStatus();
       if (bootEpoch !== currentBootEpoch) return;
       currentHwid = useHardwareBanStore.getState().hwid;
@@ -784,6 +838,12 @@ export function initHardwareEventService(): () => void {
       if (attestedBase || isTauriRuntime()) {
         connectDirectiveStream(currentHwid);
       }
+
+      heartbeatTimer = setInterval(() => {
+        if (bootEpoch !== currentBootEpoch || !currentHwid) return;
+        ensureDirectiveStreamConnected();
+        void sendPresenceHeartbeat(currentHwid);
+      }, HEARTBEAT_INTERVAL_MS);
 
       if (!attestedBase) {
         for (const delayMs of [4000, 10000, 25000, 45000]) {
@@ -801,6 +861,16 @@ export function initHardwareEventService(): () => void {
     isInitialized = false;
     window.removeEventListener('online', handleOnline);
     window.removeEventListener('beforeunload', handleBeforeUnload);
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    if (unlistenLifetimeBytes) {
+      try {
+        unlistenLifetimeBytes();
+      } catch {}
+      unlistenLifetimeBytes = null;
+    }
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;

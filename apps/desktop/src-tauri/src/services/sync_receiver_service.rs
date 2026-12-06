@@ -698,6 +698,7 @@ pub async fn handle_incoming_connection(
             ).await;
             if transfer_success {
                 temp_guard.disarm();
+                crate::telemetry::record_transferred_bytes(Some(&app_handle), total_file_size);
             }
         }
         drop(temp_guard);

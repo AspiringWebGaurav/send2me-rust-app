@@ -66,6 +66,6 @@ pub enum DriveEvent {
     ChatMessageReceived { id: String, sender_name: String, content: String, is_host: bool },
     GuestFilesUpdated { files: Vec<DriveFileMeta> },
     GuestDownloadDecision { request_id: String, approved: bool },
-    TransferCompleted { file_name: String, is_upload: bool },
+    TransferCompleted { file_name: String, file_size: u64, is_upload: bool },
     TransferFailed { file_name: String, error: String },
 }

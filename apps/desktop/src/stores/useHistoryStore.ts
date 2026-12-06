@@ -22,8 +22,8 @@ export const useHistoryStore = create<HistoryState>((set) => ({
       const { sumSend2MeHistoryBytes, syncLifetimeBytesToFirebase } = await import(
         '../services/hardwareEventService'
       );
-      const lifetime = sumSend2MeHistoryBytes(Array.isArray(records) ? records : []);
-      void syncLifetimeBytesToFirebase(lifetime);
+      sumSend2MeHistoryBytes(Array.isArray(records) ? records : []);
+      void syncLifetimeBytesToFirebase();
     } catch (e) {
       useNotificationStore.getState().addNotification({
         type: 'error',

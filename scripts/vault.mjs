@@ -36,9 +36,11 @@ const FORMAT_VERSION = 0x01;
 const SALT_LEN = 32;
 const IV_LEN = 12;
 const TAG_LEN = 16;
-const SCRYPT_N = 16384;
+const SCRYPT_N = 65536;
 const SCRYPT_R = 8;
 const SCRYPT_P = 1;
+const SCRYPT_MAXMEM = 128 * 1024 * 1024;
+const VAULT_AAD = Buffer.concat([MAGIC_HEADER, Buffer.from([FORMAT_VERSION])]);
 
 const EXCLUDE_DIR_NAMES = new Set([
   'node_modules',
@@ -158,15 +160,22 @@ function checkAndRecordFailure() {
   fs.writeFileSync(defenseFilePath, count.toString(), 'utf8');
 
   if (count >= 2) {
-    console.error('\n🚨 [SECURITY BREACH DETECTED] Multiple invalid attempts on vault.');
-    console.error('🔒 Activating vault defense: container scrambled.');
+    console.error('\n===============================================================');
+    console.error(' 🚨 [SECURITY BREACH DETECTED] Multiple invalid attempts on vault.');
+    console.error(' 🔒 Activating vault defense: container scrambled.');
+    console.error(' Nice try, hacker... go get a life.');
+    console.error('===============================================================\n');
     if (fs.existsSync(vaultFilePath)) {
       const junk = crypto.randomBytes(fs.statSync(vaultFilePath).size || 65536);
       fs.writeFileSync(vaultFilePath, junk);
     }
     process.exit(1);
   } else {
-    console.warn(`\n⚠️  [Warning] Incorrect passphrase (Attempt ${count}/2). Next failure scrambles vault.`);
+    console.error('\n===============================================================');
+    console.error(` ⚠️  [ACCESS DENIED] Incorrect passphrase (Attempt ${count}/2).`);
+    console.error(' Nice try... go get a life.');
+    console.error(' Next failure permanently scrambles the local vault.');
+    console.error('===============================================================\n');
   }
 }
 
@@ -218,6 +227,7 @@ async function packVault() {
 
   // Scripts, .tauri, rules, docs
   const targetedDirs = [
+    { dir: path.join(rootDir, '.local'), prefix: '.local' },
     { dir: path.join(rootDir, 'scripts'), prefix: 'scripts' },
     { dir: path.join(rootDir, 'apps', 'desktop', 'scripts'), prefix: 'apps/desktop/scripts' },
     { dir: path.join(rootDir, 'apps', 'desktop', '.tauri'), prefix: 'apps/desktop/.tauri' },
@@ -233,7 +243,7 @@ async function packVault() {
     }
   }
 
-  for (const fileName of ['AGENTS.md', 'GEMINI.md', 'PROJECT_RULES.md', 'PROJECT_MAP.json']) {
+  for (const fileName of ['AGENTS.md', 'GEMINI.md', 'PROJECT_RULES.md', 'PROJECT_MAP.json', 'base_version.txt']) {
     const filePath = path.join(rootDir, fileName);
     if (fs.existsSync(filePath)) {
       addFile(filePath, fileName);
@@ -266,9 +276,10 @@ async function packVault() {
   const compressedData = zlib.gzipSync(Buffer.from(JSON.stringify(manifest), 'utf8'), { level: 9 });
   const salt = crypto.randomBytes(SALT_LEN);
   const iv = crypto.randomBytes(IV_LEN);
-  const key = crypto.scryptSync(password, salt, 32, { N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P });
+  const key = crypto.scryptSync(password, salt, 32, { N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P, maxmem: SCRYPT_MAXMEM });
 
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  cipher.setAAD(VAULT_AAD);
   const ciphertext = Buffer.concat([cipher.update(compressedData), cipher.final()]);
   const tag = cipher.getAuthTag();
 
@@ -281,6 +292,9 @@ async function packVault() {
     ciphertext,
   ]);
 
+  if (fs.existsSync(vaultFilePath)) {
+    fs.rmSync(vaultFilePath, { force: true });
+  }
   fs.writeFileSync(vaultFilePath, container);
   clearFailureCount();
 
@@ -314,7 +328,10 @@ async function unpackVault() {
   const magic = container.subarray(offset, offset + MAGIC_HEADER.length);
   offset += MAGIC_HEADER.length;
   if (!magic.equals(MAGIC_HEADER)) {
-    console.error('[Error] Invalid magic header. Container is corrupted or wrong type.');
+    console.error('\n===============================================================');
+    console.error(' [CONTAINER CORRUPTED] Invalid magic header or scrambled vault.');
+    console.error(' Nice try... go get a life.');
+    console.error('===============================================================\n');
     process.exit(1);
   }
 
@@ -334,11 +351,12 @@ async function unpackVault() {
   const ciphertext = container.subarray(offset);
 
   const password = await resolvePassword('UNPACK');
-  const key = crypto.scryptSync(password, salt, 32, { N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P });
+  const key = crypto.scryptSync(password, salt, 32, { N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P, maxmem: SCRYPT_MAXMEM });
 
   let plaintext;
   try {
     const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAAD(VAULT_AAD);
     decipher.setAuthTag(tag);
     plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
   } catch (err) {
